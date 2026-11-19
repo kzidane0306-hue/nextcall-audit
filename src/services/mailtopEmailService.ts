@@ -62,6 +62,8 @@ export class MailtopEmailService implements IEmailProvider {
       from: parseFromAddress(from),
       to: [{ email: input.to }],
       subject: input.subject,
+      // Replies must reach the app, not the bare From inbox.
+      ...(env.REPLY_TO_EMAIL ? { reply_to: { email: env.REPLY_TO_EMAIL } } : {}),
       // Keeps the idempotency key visible in Mailtrap's Email Logs when a
       // duplicate send has to be investigated.
       headers: { "X-NextCall-Idempotency": input.idempotencyKey },
@@ -134,10 +136,16 @@ export class MailtopEmailService implements IEmailProvider {
  * rejected token means nothing was sent.
  */
 export function classifyMailtopError(status: number, message: string): EmailErrorKind {
+  // Throttling is checked before the allowance rules, and separately from them.
+  // "rate limit" contains the word "limit" too, so the order matters: mapping it
+  // to "quota" pinned Mailtrap as exhausted until midnight for what is really a
+  // few seconds of back-pressure.
+  if (status === 429 || /rate limit|too many requests|slow down|throttl/i.test(message)) {
+    return "rate_limited";
+  }
   // Free plan: 150 emails/day are rejected above the daily line; hourly
   // overflow is queued, so any hard "limit" answer is a stop-for-today signal.
   if (/limit|quota|exceed/i.test(message)) return "quota";
-  if (status === 429) return "quota";
   if (status === 401 || status === 403) return "auth";
   if (/api[- ]?token|unauthor|forbidden|not allowed|verif/i.test(message)) return "auth";
   if (status >= 500) return "transient";

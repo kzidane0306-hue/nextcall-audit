@@ -536,6 +536,21 @@ export interface ScreenshotUpload {
 // ==========================================
 
 /** Every event the dashboard bell can surface. */
+/** One inbound email reply, matched to the prospect it answered. */
+export interface InboundReply {
+  id: string;
+  /** Null when the sender is not in the pipeline (an unknown address). */
+  prospectId: string | null;
+  businessId: string | null;
+  fromEmail: string;
+  fromName: string | null;
+  toEmail: string | null;
+  subject: string;
+  body: string;
+  receivedAt: string;
+  createdAt: string;
+}
+
 export type NotificationType =
   | 'PROSPECT_ADDED'
   | 'REPORT_READY'

@@ -194,6 +194,11 @@ async function getEnsuredCollection(name: string) {
   return db.collection(name);
 }
 
+/** Inbound email replies, matched to the prospect they answered. */
+export async function getInboundRepliesCollection() {
+  return getEnsuredCollection("inbound_replies");
+}
+
 export async function getNotificationsCollection() {
   return getEnsuredCollection("notifications");
 }

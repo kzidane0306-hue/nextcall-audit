@@ -45,6 +45,8 @@ export class ResendEmailService implements IEmailProvider {
           subject: input.subject,
           html: input.html,
           ...(input.text ? { text: input.text } : {}),
+          // Replies must reach the app, not the bare From inbox.
+          ...(env.REPLY_TO_EMAIL ? { reply_to: env.REPLY_TO_EMAIL } : {}),
           attachments: input.attachments?.map((a) => ({
             filename: a.filename,
             content:
@@ -80,7 +82,10 @@ export class ResendEmailService implements IEmailProvider {
 }
 
 export function classifyResendError(message: string): EmailErrorKind {
-  if (/quota|rate limit|too many requests|429/i.test(message)) return "quota";
+  // Checked first and separately: a throttle is temporary, and treating it as a
+  // spent allowance is what took a provider out for the rest of the day.
+  if (/rate limit|too many requests|429|throttl/i.test(message)) return "rate_limited";
+  if (/quota/i.test(message)) return "quota";
   if (/api key|unauthor|forbidden|401|403/i.test(message)) return "auth";
   if (/timeout|network|ECONNRESET|ETIMEDOUT|5\d\d/i.test(message)) return "transient";
   return "permanent";

@@ -28,6 +28,14 @@ const envSchema = z.object({
   // Email Outreach (Resend) --- NEW ---
   RESEND_API_KEY: z.string().optional(),
   RESEND_FROM_EMAIL: z.string().email().optional(),
+
+  /**
+   * Where replies to outreach emails should land so the app can read them
+   * (e.g. reply@reply.getnextcall.com, routed by Mailgun inbound to
+   * /api/webhooks/inbound-reply). Left unset, replies simply go to the From
+   * address as before.
+   */
+  REPLY_TO_EMAIL: z.string().email().optional(),
  
   //Email Outreach (Resend) 
   RESEND_WEBHOOK_SECRET: z.string().optional(), // NEW

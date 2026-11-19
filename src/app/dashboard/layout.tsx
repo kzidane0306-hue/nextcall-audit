@@ -9,7 +9,7 @@ import { ToastProvider } from "@/components/ui/toast";
 import { AutomationHeartbeat } from "@/components/dashboard/AutomationHeartbeat";
 import { EngineSwitch } from "@/components/dashboard/EngineSwitch";
 import { cn } from "@/lib/utils";
-import { LayoutDashboard, Compass, Kanban, Settings, Camera, Menu, PanelLeft, Bell } from "lucide-react";
+import { LayoutDashboard, Compass, Kanban, Settings, Camera, Menu, PanelLeft, Bell, Inbox } from "lucide-react";
 
 const navItems = [
     { href: "/dashboard", label: "Dashboard", icon: LayoutDashboard },
@@ -17,6 +17,7 @@ const navItems = [
     { href: "/dashboard/screenshot", label: "From Screenshot", icon: Camera },
     { href: "/dashboard/pipeline", label: "Pipeline", icon: Kanban },
     { href: "/dashboard/notifications", label: "Notifications", icon: Bell },
+    { href: "/dashboard/replies", label: "Replies", icon: Inbox },
     { href: "/dashboard/settings", label: "Settings", icon: Settings },
 ];
 

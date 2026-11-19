@@ -71,6 +71,8 @@ export class MailgunEmailService implements IEmailProvider {
     form.append("from", from);
     form.append("to", input.to);
     form.append("subject", input.subject);
+    // Replies must reach the app, not the bare From inbox.
+    if (env.REPLY_TO_EMAIL) form.append("h:Reply-To", env.REPLY_TO_EMAIL);
     if (input.text) form.append("text", input.text);
     if (input.html) form.append("html", input.html);
     form.append("h:X-NextCall-Idempotency", input.idempotencyKey);
@@ -130,10 +132,17 @@ export class MailgunEmailService implements IEmailProvider {
  * rejected key means nothing was sent.
  */
 export function classifyMailgunError(status: number, message: string): EmailErrorKind {
-  if (/quota|daily sending limit|daily limit|limit reached|too many|rate limit/i.test(message)) {
+  // Rate limiting is checked FIRST and separately. It is temporary - a throttle
+  // clears in seconds or minutes - but it used to map to "quota", which pinned
+  // the provider as exhausted until midnight. One 429 at 06:10 was enough to
+  // take Mailgun out for the whole day while its counter read 68/100.
+  if (status === 429 || /too many|rate limit|throttl|slow down/i.test(message)) {
+    return "rate_limited";
+  }
+  if (/quota|daily sending limit|daily limit|limit reached/i.test(message)) {
     return "quota";
   }
-  if (status === 402 || status === 429) return "quota";
+  if (status === 402) return "quota";
   if (status === 401 || status === 403) return "auth";
   // 404 here means "domain not found" — a setup problem, nothing was sent.
   if (status === 404) return "auth";
