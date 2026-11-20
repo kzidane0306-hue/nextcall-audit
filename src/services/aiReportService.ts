@@ -17,6 +17,12 @@ const ReportSchema = z.object({
   recommendedNextSteps: z.array(z.string()).min(1)
 });
 
+/** Reads a positive number from the environment, else the fallback. */
+const envNumber = (raw: string | undefined, fallback: number): number => {
+  const parsed = Number(raw);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
+};
+
 export class AIReportService {
   async generateAuditReport(business: Business, audit: AuditResult): Promise<AuditReport> {
     logger.info(`[AIReportService] Generating advanced customer-journey AI report for ${business.name}...`);
@@ -206,10 +212,10 @@ NEXTCALL OPPORTUNITIES MAPPED BY ENGINE:
         thinking: "low", // small reasoning budget improves prose quality for this long-form report
         model: AI_CHAINS.main,
         // Hard ceiling for the report call: a slow or hung router model must
-        // never eat the worker function's whole execution window (60s). A
-        // failed report does not fail the audit — it is retried as its own
-        // small REPORT job / regenerated before any email is sent.
-        timeoutMs: 45_000,
+        // never eat the worker function's whole execution window. Locally a
+        // cold Render router needs 60-95s to wake — REPORT_TIMEOUT_MS=120000
+        // lets the first attempt succeed instead of burning two 45s failures.
+        timeoutMs: envNumber(process.env.REPORT_TIMEOUT_MS, 45_000),
         singleAttempt: true,
       });
 

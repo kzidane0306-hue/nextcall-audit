@@ -1,6 +1,7 @@
 import "server-only";
 
 import { engineStateService } from "@/services/engineStateService";
+import { warmRouter } from "@/lib/ai/warmup";
 import { logger } from "@/lib/logger";
 import { getErrorMessage } from "@/lib/errors";
 
@@ -39,6 +40,10 @@ export function startSelfCron(): void {
       try {
         const engine = await engineStateService.isAutomationLive();
         if (!engine.live) return;
+
+        // Local runs have no bandwidth bill: keep the FreeLLMApi router awake
+        // so report calls never pay the 60-95s Render cold start.
+        void warmRouter(5_000).catch(() => undefined);
 
         await fetch(`${baseUrl}/api/workers/audit`, {
           method: "POST",
