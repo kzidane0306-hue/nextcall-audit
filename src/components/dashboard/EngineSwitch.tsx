@@ -114,6 +114,7 @@ export function EngineSwitch() {
     };
 
     const live = Boolean(status?.on && status?.live);
+    const alwaysOn = status?.reason === "always-on";
     const label = !status ? "ENGINE …" : live ? "ENGINE ON" : status.on ? "ENGINE IDLE" : "ENGINE OFF";
     const title = error
         ? `Engine switch error: ${error}`
@@ -124,6 +125,18 @@ export function EngineSwitch() {
                 : status.on
                     ? "Engine is ON but no activity reached the server — it will switch itself OFF. Click to keep working."
                     : `Turn the engine ON — audit/auto-send/follow-up workers run while you work, and auto-off ${ttlMinutes} minutes after the app closes.`;
+
+    if (alwaysOn) {
+        return (
+            <span
+                className="flex items-center gap-1.5 rounded-md border border-emerald-500/60 bg-emerald-500/10 px-2.5 py-1 text-xs font-semibold tracking-wide text-emerald-400"
+                title="Automation is always on — it starts with the app and needs no switch."
+            >
+                <span aria-hidden className="h-2 w-2 rounded-full bg-emerald-400 motion-safe:animate-pulse" />
+                AUTOMATION ON
+            </span>
+        );
+    }
 
     return (
         <button

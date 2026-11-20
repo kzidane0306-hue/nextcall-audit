@@ -138,6 +138,17 @@ export function decideLiveness(
   return { live: false, reason, keepAlive: false };
 }
 
+/**
+ * Always-on hosts (a local machine that runs the app for the operator): the
+ * engine is live whenever the process runs — no switch, no heartbeat, no
+ * auto-off. The dashboard shows a static AUTOMATION ON pill instead of the
+ * button.
+ */
+export function engineAlwaysOn(): boolean {
+  const raw = (process.env.ENGINE_ALWAYS_ON ?? "").trim().toLowerCase();
+  return raw === "1" || raw === "true" || raw === "yes";
+}
+
 class EngineStateService {
   /** Raw stored state. Throws on storage failure (callers decide). */
   private async readState(): Promise<EngineState> {
@@ -229,6 +240,10 @@ class EngineStateService {
    * gated and keep working).
    */
   async isAutomationLive(): Promise<EngineLive> {
+    if (engineAlwaysOn()) {
+      return { live: true, on: true, reason: "always-on", lastHeartbeatAt: null };
+    }
+
     let state: EngineState;
     try {
       state = await this.readState();
