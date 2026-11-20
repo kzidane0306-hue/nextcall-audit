@@ -41,15 +41,21 @@ export interface AutoSendReport {
   skipped: string;
 }
 
+/** Reads a positive integer env var, falling back when unset or invalid. */
+function envNumber(raw: string | undefined, fallback: number): number {
+  const parsed = Number.parseInt((raw ?? "").trim(), 10);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
+}
+
 /**
- * How many initial emails one pass may send.
+ * How many initial emails one pass may send (SEND_MAX_PER_PASS).
  *
- * ONE. The send worker is invoked every 2 minutes and sends a single email —
- * a slow, steady drip that is gentle on the providers' rate limits and keeps
- * the pipeline moving around the clock. The 2-minute cron is the pacing; the
- * per-provider daily quotas are the ceiling.
+ * Default 1 — the classic slow drip. With SEND_MAX_PER_PASS=3 the pass sends
+ * three emails, each led by a DIFFERENT provider (round-robin), and the send
+ * route's minimum gap paces the passes — so three free tiers serve roughly
+ * one email each per gap instead of piling every email onto Mailgun.
  */
-export const MAX_SENDS_PER_PASS = 1;
+export const MAX_SENDS_PER_PASS = envNumber(process.env.SEND_MAX_PER_PASS, 1);
 
 /**
  * AI reports generated inside one pass. Each is an LLM call, so the pass stays
@@ -102,7 +108,7 @@ class AutoSendService {
       const sendPlan = await emailQuotaService.getSendPlan();
       if (sendPlan.length === 0) return 0;
 
-      const prospects = await prospectPersistenceService.getAllProspects();
+      const prospects = await prospectPersistenceService.getUncontactedProspects();
       const candidates = prospects.filter(
         (p) =>
           p.pipelineStatus === "NEW" &&
@@ -126,7 +132,28 @@ class AutoSendService {
     }
   }
 
+  /** One pass at a time: overlapping passes break the pacing promise. */
+  private passInFlight = false;
+
   async runPass(options: { maxSends?: number } = {}): Promise<AutoSendReport> {
+    if (this.passInFlight) {
+      return {
+        ran: false,
+        dryRun: false,
+        candidates: 0,
+        sent: 0,
+        skipped: "previous send pass still running",
+      };
+    }
+    this.passInFlight = true;
+    try {
+      return await this.runPassInner(options);
+    } finally {
+      this.passInFlight = false;
+    }
+  }
+
+  private async runPassInner(options: { maxSends?: number } = {}): Promise<AutoSendReport> {
     const maxSends = Math.max(0, options.maxSends ?? MAX_SENDS_PER_PASS);
     const settings = await automationSettingsService.getSettingsOrDefaults();
 
@@ -188,7 +215,7 @@ class AutoSendService {
       };
     }
 
-    const prospects = await prospectPersistenceService.getAllProspects();
+    const prospects = await prospectPersistenceService.getUncontactedProspects();
     // The contact email is resolved per candidate below (prospect first, then
     // the best address the audit/website found), so a prospect whose address
     // was never copied out of the audit still gets its email.
@@ -246,6 +273,9 @@ class AutoSendService {
         // pass. Once the budget is spent the prospect is skipped with an
         // AI_BUDGET code and picked up by the next pass 15 minutes later.
         allowAiReport: reportsGenerated < MAX_REPORTS_PER_PASS,
+        // Round-robin: each email of the pass leads with a different provider,
+        // so three free tiers serve three emails in one pass.
+        preferredProvider: sendPlan.length > 0 ? sendPlan[sent % sendPlan.length] : undefined,
       });
 
       if (outcome.ok) {

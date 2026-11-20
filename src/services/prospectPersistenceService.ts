@@ -205,6 +205,28 @@ export class ProspectPersistenceService {
   }
 
   /**
+   * Auto-send's fetch: only NEW + UNCONTACTED prospects, filtered server-side.
+   * getAllProspects() loads every prospect (1000+ rows on the free Astra tier)
+   * and regularly blows the 30 s command timeout, silently emptying a send
+   * pass; this targeted read stays small and fast.
+   */
+  async getUncontactedProspects(limit = 500): Promise<Prospect[]> {
+    try {
+      const collection = await getProspectsCollection();
+      const docs = await collection
+        .find({ pipelineStatus: "NEW", outreachState: "UNCONTACTED" }, { limit })
+        .toArray();
+      return docs as unknown as Prospect[];
+    } catch (error) {
+      logger.error(
+        `[ProspectPersistenceService] Failed to get uncontacted prospects:`,
+        getErrorMessage(error)
+      );
+      return [];
+    }
+  }
+
+  /**
    * Updates the pipeline status of a prospect.
    */
   async updateStatus(id: string, status: PipelineStatus): Promise<void> {

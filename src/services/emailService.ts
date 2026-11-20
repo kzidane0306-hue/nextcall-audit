@@ -45,7 +45,10 @@ export class EmailService {
     private readonly quota: QuotaGateway = emailQuotaService
   ) {}
 
-  async send(input: SendEmailInput): Promise<SendEmailOutput> {
+  async send(
+    input: SendEmailInput,
+    options: { preferProvider?: EmailProviderName } = {}
+  ): Promise<SendEmailOutput> {
     const plan = await this.quota.getSendPlan();
 
     if (plan.length === 0) {
@@ -64,7 +67,15 @@ export class EmailService {
     const failures: string[] = [];
     let lastKind: EmailErrorKind = "quota";
 
-    for (const name of plan) {
+    // Round-robin: the caller may name the provider that leads this email
+    // (one email per provider per pass). The other providers stay behind it
+    // as the fallback chain — a throttled lead simply hands over.
+    const ordered =
+      options.preferProvider && plan.includes(options.preferProvider)
+        ? [options.preferProvider, ...plan.filter((name) => name !== options.preferProvider)]
+        : plan;
+
+    for (const name of ordered) {
       const provider = this.providers[name];
       const label = EMAIL_PROVIDER_LABELS[name];
 
@@ -99,6 +110,14 @@ export class EmailService {
 
       lastKind = result.errorKind ?? "permanent";
       failures.push(result.error ?? `${label} failed`);
+
+      if (lastKind === "rate_limited") {
+        // Nothing was sent, so the email can go out through the next provider.
+        // Cool this one down for minutes; do NOT pin it for the day.
+        await this.quota.markRateLimited(name);
+        logger.warn(`[EmailService] ${label} throttled us, trying the next provider.`);
+        continue;
+      }
 
       if (lastKind === "quota") {
         // Keep the provider's own words with the flag — at 68/100, "limit

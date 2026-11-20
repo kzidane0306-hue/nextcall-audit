@@ -6,6 +6,7 @@ import { outreachPersistenceService } from "@/services/outreachPersistenceServic
 import { persistenceService } from "@/services/persistenceService";
 import { emailService } from "@/services/emailService";
 import { EmailAttachment } from "@/services/emailProvider";
+import { EmailProviderName } from "@/types";
 import { outreachSafetyService } from "@/services/outreachSafetyService";
 import { renderEmailHtml } from "@/lib/emailRenderer";
 import { getOpenTrackingUrl } from "@/lib/openTracking";
@@ -42,6 +43,8 @@ export interface SendInitialOptions {
    * auto-send pass turns this off once its per-run AI budget is spent.
    */
   allowAiReport?: boolean;
+  /** Which provider should lead this email (round-robin across the free tiers). */
+  preferredProvider?: EmailProviderName;
 }
 
 class OutreachSendService {
@@ -199,14 +202,17 @@ class OutreachSendService {
     const idempotencyKey = outreachSafetyService.generateIdempotencyKey(prospectId, 0);
     let sendResult;
     try {
-      sendResult = await emailService.send({
-        to: prospect.contactEmail!,
-        subject,
-        html: htmlBody,
-        text: plainTextBody,
-        idempotencyKey,
-        attachments: auditAttachment ? [auditAttachment] : undefined,
-      });
+      sendResult = await emailService.send(
+        {
+          to: prospect.contactEmail!,
+          subject,
+          html: htmlBody,
+          text: plainTextBody,
+          idempotencyKey,
+          attachments: auditAttachment ? [auditAttachment] : undefined,
+        },
+        { preferProvider: options.preferredProvider }
+      );
     } catch (sendError) {
       // The throw happened after the claim — revert so the send can be retried
       await prospectPersistenceService.revertOutreachState(prospectId, "UNCONTACTED");
