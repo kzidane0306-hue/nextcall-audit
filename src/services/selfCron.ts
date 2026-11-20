@@ -23,9 +23,14 @@ import { getErrorMessage } from "@/lib/errors";
 const TICK_INTERVAL_MS = 60 * 1000;
 
 export function startSelfCron(): void {
-  const baseUrl = process.env.RENDER_EXTERNAL_URL;
+  // SELF_CRON_URL covers a local machine behind ngrok; RENDER_EXTERNAL_URL is
+  // injected by Render itself. Without either, the external cron drives the
+  // worker (Vercel).
+  const baseUrl = (process.env.SELF_CRON_URL ?? process.env.RENDER_EXTERNAL_URL ?? "")
+    .trim()
+    .replace(/\/+$/, "");
   if (!baseUrl) {
-    logger.debug("[SelfCron] RENDER_EXTERNAL_URL is not set — self-cron disabled (not on Render).");
+    logger.debug("[SelfCron] SELF_CRON_URL / RENDER_EXTERNAL_URL are not set — self-cron disabled.");
     return;
   }
 

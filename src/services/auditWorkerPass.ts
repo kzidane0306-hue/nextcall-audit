@@ -38,17 +38,20 @@ import { engineStateService } from "@/services/engineStateService";
  *     so concurrent passes can never double-send.
  */
 
-/** Two jobs per pass — a screenshot job adds an AI read on top of the
- *  15-25s pipeline; the window below gates how many actually start. */
-const MAX_JOBS_PER_PASS = 2;
+/**
+ * Tunables — serverless windows are short (Vercel: 60s), so the defaults are
+ * conservative: two jobs and a 55-second budget. On a local machine (no
+ * timeout, no CPU quota) set WORKER_MAX_JOBS_PER_PASS / WORKER_BUDGET_MS in
+ * .env.local and a pass chews a whole batch instead of dribbling one job out.
+ */
+const envNumber = (raw: string | undefined, fallback: number): number => {
+  const parsed = Number(raw);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
+};
 
-/** Keep a margin at the end of the pass for the final database writes.
- *  Everything a pass starts must also end inside this budget. */
-const FUNCTION_BUDGET_MS = 55_000;
-
-/** A job is only claimed when at least this much room is left — every stage
- *  (vision read + crawl + audit, or a report call) fits inside it. */
-const JOB_RESERVE_MS = 45_000;
+const MAX_JOBS_PER_PASS = envNumber(process.env.WORKER_MAX_JOBS_PER_PASS, 2);
+const FUNCTION_BUDGET_MS = envNumber(process.env.WORKER_BUDGET_MS, 55_000);
+const JOB_RESERVE_MS = envNumber(process.env.WORKER_JOB_RESERVE_MS, 45_000);
 
 /** One pass at a time per instance: overlapping triggers share the result. */
 let passInFlight = false;
