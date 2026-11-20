@@ -5,7 +5,14 @@ import Link from "next/link";
 import { logger } from "@/lib/logger";
 import { getErrorMessage } from "@/lib/errors";
 import { formatRelativeTime } from "@/lib/notificationTypes";
-import { cn } from "@/lib/utils";
+
+interface SentEmailView {
+  subject: string;
+  body: string;
+  sentAt: string;
+  stage: number | null;
+  provider: string | null;
+}
 
 interface InboundReply {
   id: string;
@@ -18,9 +25,13 @@ interface InboundReply {
   body: string;
   receivedAt: string;
   createdAt: string;
+  sentEmail: SentEmailView | null;
 }
 
-/** The replies inbox: every message a prospect wrote back. */
+/**
+ * The replies inbox, thread-style: the email WE sent on top, the reply that
+ * came back underneath — the way a mail client shows a conversation.
+ */
 export default function RepliesClient() {
   const [replies, setReplies] = useState<InboundReply[]>([]);
   const [loading, setLoading] = useState(true);
@@ -71,8 +82,9 @@ export default function RepliesClient() {
 
       {!loading && replies.length === 0 && (
         <div className="border border-dashed border-[#2b3948] px-4 py-10 text-center text-xs text-muted-foreground">
-          No replies yet. When a prospect answers an audit email, the message lands here — matched to
-          its pipeline row, and the automated follow-ups stop for that prospect.
+          No replies yet. When a prospect answers an audit email, the conversation shows here — the
+          email you sent and their reply — matched to its pipeline row, and the automated follow-ups
+          stop for that prospect.
         </div>
       )}
 
@@ -104,16 +116,37 @@ export default function RepliesClient() {
               )}
             </div>
           </header>
-          <div className="px-3 py-2">
-            <p className="truncate text-xs font-semibold text-foreground/90">{reply.subject}</p>
-            <pre
-              className={cn(
-                "mt-2 max-h-64 overflow-auto whitespace-pre-wrap break-words font-sans text-xs leading-relaxed text-foreground/80"
-              )}
-            >
+
+          {reply.sentEmail && (
+            <section className="border-b border-dashed border-[#2b3948] bg-black/10 px-3 py-2">
+              <div className="flex items-center gap-2 text-[10px] font-semibold tracking-[0.16em] text-muted-foreground">
+                <span>SENT</span>
+                <span className="text-muted-foreground/60">//</span>
+                <span>{formatRelativeTime(reply.sentEmail.sentAt)}</span>
+                {reply.sentEmail.provider && (
+                  <span className="text-muted-foreground/60">// {reply.sentEmail.provider}</span>
+                )}
+              </div>
+              <p className="mt-1 truncate text-xs font-semibold text-foreground/90">
+                {reply.sentEmail.subject}
+              </p>
+              <pre className="mt-1 max-h-32 overflow-auto whitespace-pre-wrap break-words font-sans text-[11px] leading-relaxed text-muted-foreground">
+                {reply.sentEmail.body || "(no body stored)"}
+              </pre>
+            </section>
+          )}
+
+          <section className="px-3 py-2">
+            <div className="flex items-center gap-2 text-[10px] font-semibold tracking-[0.16em] text-primary">
+              <span>REPLIED</span>
+              <span className="text-primary/50">//</span>
+              <span className="text-muted-foreground">{formatRelativeTime(reply.receivedAt)}</span>
+            </div>
+            <p className="mt-1 truncate text-xs font-semibold text-foreground">{reply.subject}</p>
+            <pre className="mt-2 max-h-64 overflow-auto whitespace-pre-wrap break-words font-sans text-xs leading-relaxed text-foreground/80">
               {reply.body || "(empty body)"}
             </pre>
-          </div>
+          </section>
         </article>
       ))}
     </div>

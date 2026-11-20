@@ -4,6 +4,7 @@ import { env } from "@/lib/env";
 import { logger } from "@/lib/logger";
 import { getErrorMessage } from "@/lib/errors";
 import { verifyMailgunSignature } from "@/lib/webhookEvents";
+import { parseRawEmail } from "@/lib/rawMime";
 import { inboundReplyService } from "@/services/inboundReplyService";
 
 export const dynamic = "force-dynamic";
@@ -24,7 +25,13 @@ export const dynamic = "force-dynamic";
 export async function POST(request: NextRequest) {
   try {
     const contentType = request.headers.get("content-type") ?? "";
-    let fields: { from: string; to?: string; subject?: string; body?: string };
+    let fields: {
+      from: string;
+      to?: string;
+      subject?: string;
+      body?: string;
+      receivedAt?: string;
+    };
 
     if (contentType.includes("multipart/form-data") || contentType.includes("x-www-form-urlencoded")) {
       const form = await request.formData();
@@ -43,6 +50,23 @@ export async function POST(request: NextRequest) {
         to: String(form.get("recipient") ?? form.get("to") ?? ""),
         subject: String(form.get("subject") ?? ""),
         body: String(form.get("body-plain") ?? form.get("stripped-text") ?? ""),
+      };
+    } else if (contentType.includes("text/plain")) {
+      // Raw MIME forwarded by a Cloudflare Email Worker. There is no Mailgun
+      // signature on this path, so the shared cron secret is the auth.
+      const provided = request.headers.get("x-cron-secret") ?? "";
+      if (!process.env.CRON_SECRET || provided !== process.env.CRON_SECRET) {
+        return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+      }
+      const parsed = parseRawEmail(await request.text());
+      const received = parsed.date ? new Date(parsed.date) : null;
+      fields = {
+        from: parsed.from,
+        to: parsed.to,
+        subject: parsed.subject,
+        body: parsed.body,
+        receivedAt:
+          received && Number.isFinite(received.getTime()) ? received.toISOString() : undefined,
       };
     } else {
       const provided = request.headers.get("x-cron-secret") ?? "";
