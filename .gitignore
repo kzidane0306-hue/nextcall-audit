@@ -55,3 +55,6 @@ yarn-error.log*
 *.swo
 .vercel
 .env*
+app-boot.log
+tunnel-now.log
+tunnel-boot.log
