@@ -1,4 +1,5 @@
 import "server-only";
+import { AI_CHAINS } from "./chains";
 import { LLMProvider, LLMRequest, ProviderError, ProviderErrorKind, ProviderId } from "./types";
 
 /**
@@ -49,6 +50,12 @@ const SLOT_IDS = {
 function readEnv(name: string): string {
   return (process.env[name] ?? "").trim();
 }
+
+/** Chain aliases ("auto", "auto:main", …) exist only on the FreeLLMApi router
+ * — it exposes every chain as a model. A direct vendor slot (Groq, NVIDIA, …)
+ * must translate the alias into its own concrete FREE*_MODEL, or the whole
+ * non-router part of the chain fails with model 404s at once. */
+const CHAIN_ALIASES: ReadonlySet<string> = new Set(Object.values(AI_CHAINS));
 
 /** Long reports need room; interactive calls pass a shorter `timeoutMs`. */
 const DEFAULT_TIMEOUT_MS = 90_000;
@@ -128,10 +135,16 @@ export class OpenAICompatibleProvider implements LLMProvider {
       messages.push({ role: "user", content: req.user });
     }
 
+    // Chain alias + direct vendor slot → the slot's own model. Concrete
+    // model names pass through untouched.
+    const requestedModel = req.model ?? this.model;
+    const model =
+      requestedModel && CHAIN_ALIASES.has(requestedModel)
+        ? this.model || requestedModel
+        : requestedModel;
+
     const body: Record<string, unknown> = {
-      // The chain name wins when the caller picked one: the router exposes
-      // every chain as a model, so one key serves all of them.
-      model: req.model ?? this.model,
+      model,
       messages,
       temperature: req.temperature ?? 0.4,
       max_tokens: req.maxOutputTokens,

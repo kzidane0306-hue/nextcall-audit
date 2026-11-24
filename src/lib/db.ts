@@ -29,9 +29,16 @@ export async function getDbClient(): Promise<Db> {
   if (!dbClient) {
     logger.debug("Initializing Astra DB client...");
 
-    const client = new DataAPIClient(
-      env.ASTRA_DB_APPLICATION_TOKEN
-    );
+    const client = new DataAPIClient(env.ASTRA_DB_APPLICATION_TOKEN, {
+      timeoutDefaults: {
+        // Free-tier Astra regularly answers in 15-25s while passes hammer it;
+        // the library's 15s request default turned screenshot ingest into
+        // "Command timed out after 15000ms" failures at exactly the moment
+        // the operator pastes a new business.
+        requestTimeoutMs: 45_000,
+        generalMethodTimeoutMs: 45_000,
+      },
+    });
 
     dbClient = client.db(
       env.ASTRA_DB_API_ENDPOINT
