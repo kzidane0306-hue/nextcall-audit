@@ -1,7 +1,6 @@
 "use client";
 
 import { useState } from "react";
-import { useRouter } from "next/navigation";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from "@/components/ui/card";
@@ -11,7 +10,6 @@ export default function LoginPage() {
   const [password, setPassword] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(false);
-  const router = useRouter();
 
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -26,8 +24,12 @@ export default function LoginPage() {
       });
 
       if (res.ok) {
-        router.push("/dashboard");
-        router.refresh();
+        // Full page navigation. Some in-app browsers (Messenger, Instagram,
+        // WebView shells) don't apply the cookie that the login fetch just
+        // set to the router's follow-up fetches, so /dashboard silently
+        // bounces back to /login. A hard reload makes the browser send the
+        // new cookie for real — verified against a Messenger recording.
+        window.location.assign("/dashboard");
       } else {
         const data = await res.json();
         // Server-side configuration problems name the offending variables
