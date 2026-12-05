@@ -77,6 +77,17 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ error: "That job could not be re-queued." }, { status: 500 });
     }
 
+    // A retried job must not wait for the next poll or cron tick — kick a
+    // pass right after the response leaves, exactly like the ingest route
+    // does. The pass is engine-gated and single-flighted by itself.
+    after(async () => {
+      try {
+        await runWorkerPass({ workerId: `retry-${Date.now()}` });
+      } catch (error) {
+        logger.error("[API /jobs] Retry pass failed:", getErrorMessage(error));
+      }
+    });
+
     return NextResponse.json({ success: true });
   } catch (error) {
     logger.error("[API /jobs] Retry failed:", getErrorMessage(error));

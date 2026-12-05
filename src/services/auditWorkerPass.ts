@@ -83,6 +83,7 @@ async function runPass(workerId: string): Promise<PassSummary> {
 
   let done = 0;
   let failed = 0;
+  let warmKicked = false;
   const results: PassSummary["results"] = [];
 
   while (done + failed < MAX_JOBS_PER_PASS) {
@@ -92,6 +93,17 @@ async function runPass(workerId: string): Promise<PassSummary> {
 
     const job = await jobQueueService.claimNext(workerId);
     if (!job) break;
+
+    // First claimed job of the pass: fire a patient background warm at the
+    // router. The vision read (direct NVIDIA/Groq) and the website crawl run
+    // without the router, so this wake request rides alongside them — by the
+    // time the pass reaches its first text call the router has usually
+    // finished booting, instead of that call sitting inside a 90s timeout
+    // waiting for a sleeping Render instance to wake.
+    if (!warmKicked) {
+      warmKicked = true;
+      void warmRouter(45_000).catch(() => undefined);
+    }
 
     try {
       // Report-stage job: the deterministic audit already exists — write its

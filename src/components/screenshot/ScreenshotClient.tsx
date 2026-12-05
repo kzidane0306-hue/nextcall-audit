@@ -391,15 +391,20 @@ export default function ScreenshotClient() {
       formData.append("google", googleFile);
       if (facebookFile) formData.append("facebook", facebookFile);
 
-      // The free Render instance can hiccup for a few seconds while it
-      // restarts or wakes up — the proxy answers 502/503 with an HTML page,
-      // which used to surface the misleading "screenshots could not be read"
-      // message even though nothing was ever read (queueing is AI-free).
-      // Retry transient failures automatically; a handled 4xx is a real
+      // The free Render instance sleeps after ~15 quiet minutes and takes
+      // 30-90s to wake; while it wakes the proxy answers 502/503 with an
+      // HTML page, which used to surface the misleading "screenshots could
+      // not be read" message even though nothing was ever read (queueing is
+      // AI-free). The old 3-attempt retry gave up after ~15s — sooner than a
+      // wake finishes — so the first upload after a break failed. Keep
+      // trying across one full wake window instead; a handled 4xx is a real
       // answer and must reach the operator as-is.
+      const deadline = Date.now() + 75_000;
       let response: Response | null = null;
       let transient: unknown = null;
-      for (let attempt = 1; attempt <= 3; attempt++) {
+      let attempt = 0;
+      while (Date.now() < deadline) {
+        attempt += 1;
         try {
           const candidate = await fetch("/api/businesses/manual", { method: "POST", body: formData });
           if (candidate.ok || (candidate.status >= 400 && candidate.status < 500)) {
@@ -410,9 +415,9 @@ export default function ScreenshotClient() {
         } catch (err) {
           transient = err;
         }
-        if (attempt < 3) {
-          await new Promise((resolve) => setTimeout(resolve, attempt === 1 ? 2500 : 6000));
-        }
+        const waitMs = Math.min(3_000 * attempt, 15_000);
+        if (Date.now() + waitMs >= deadline) break;
+        await new Promise((resolve) => setTimeout(resolve, waitMs));
       }
       if (!response) throw transient ?? new Error("The app did not answer.");
 
@@ -426,7 +431,7 @@ export default function ScreenshotClient() {
       }
 
       if (!response.ok) {
-        const message: string = data.error ?? "The server did not answer after three tries. Press ADD TO QUEUE again — your screenshots are still here.";
+        const message: string = data.error ?? "The server did not wake up in time (the free host sleeps between sessions). Press ADD TO QUEUE again — your screenshots are still here.";
         setError(message);
         toast.error("Could not queue this business", message);
         return;
