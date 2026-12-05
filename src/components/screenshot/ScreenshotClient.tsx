@@ -437,6 +437,13 @@ export default function ScreenshotClient() {
         return;
       }
 
+      if (data.duplicate) {
+        toast.warning(
+          "Already in the queue",
+          "This exact screenshot is already queued or was just audited — check the list instead of pressing again."
+        );
+      }
+
       setReceipt({
         jobId: typeof data.jobId === "string" ? data.jobId : "unknown",
         hasFacebook: Boolean(data.hasFacebook),

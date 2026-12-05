@@ -496,6 +496,8 @@ export interface AuditJob {
    * still has to read them with AI — nothing runs at queue time. null after.
    */
   screenshots?: { googleId: string; facebookId: string | null } | null;
+  /** SHA-256 of the Google screenshot — dedupes re-pressing ADD TO QUEUE. */
+  screenshotHash?: string | null;
   stage: AuditJobStage;
   status: AuditJobStatus;
   attempts: number;

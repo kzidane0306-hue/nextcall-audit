@@ -190,6 +190,11 @@ class MemoryCollection {
     return docs.length > 0 ? clone(docs[0]) : null;
   }
 
+  async countDocuments(filter: Record<string, unknown>, upperBound?: number): Promise<number> {
+    const count = matches(filter, undefined, this.store).length;
+    return upperBound !== undefined ? Math.min(count, upperBound) : count;
+  }
+
   find(
     filter: Record<string, unknown>,
     options?: { sort?: Record<string, 1 | -1>; limit?: number }

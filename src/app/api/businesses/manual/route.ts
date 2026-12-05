@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
-import { randomUUID } from "crypto";
+import { createHash, randomUUID } from "crypto";
 import { getScreenshotUploadsCollection } from "@/lib/db";
 import { jobQueueService } from "@/services/jobQueueService";
 import { warmRouterInBackground } from "@/lib/ai/warmup";
@@ -64,6 +64,12 @@ export async function POST(request: NextRequest) {
     const googleId = randomUUID();
     const facebookId = facebookFile instanceof File ? randomUUID() : null;
 
+    // Same-image dedupe: the operator re-presses ADD TO QUEUE when the panel
+    // feels slow, and two identical audits would churn the queue. The hash is
+    // stored on the job and checked at enqueue time.
+    const googleBytes = Buffer.from(await googleFile.arrayBuffer());
+    const googleHash = createHash("sha256").update(googleBytes).digest("hex");
+
     const now = new Date().toISOString();
     const uploads: Array<{
       id: string;
@@ -77,7 +83,7 @@ export async function POST(request: NextRequest) {
         id: googleId,
         kind: "google" as const,
         mimeType: googleFile.type,
-        dataBase64: Buffer.from(await googleFile.arrayBuffer()).toString("base64"),
+        dataBase64: googleBytes.toString("base64"),
         bytes: googleFile.size,
         createdAt: now,
       },
@@ -97,6 +103,7 @@ export async function POST(request: NextRequest) {
 
     const job = await jobQueueService.enqueue({
       screenshots: { googleId, facebookId },
+      screenshotHash: googleHash,
     });
 
     if (!job) {
@@ -109,8 +116,12 @@ export async function POST(request: NextRequest) {
       );
     }
 
+    // When enqueue returned an existing job (same image already queued or
+    // just audited), tell the operator instead of pretending it is new.
+    const duplicate = Date.now() - new Date(job.createdAt).getTime() > 5_000;
+
     logger.info(
-      `[API /businesses/manual] Queued screenshots (${uploads.length} image(s)) as job ${job.id} — no AI at queue time.`
+      `[API /businesses/manual] Queued screenshots (${uploads.length} image(s)) as job ${job.id}${duplicate ? " (duplicate press — existing job returned)" : ""} — no AI at queue time.`
     );
 
     // Kick the audit worker straight away: even with the engine ON the external
@@ -126,6 +137,7 @@ export async function POST(request: NextRequest) {
       queued: true,
       jobId: job.id,
       hasFacebook: Boolean(facebookId),
+      duplicate,
     });
   } catch (error) {
     logger.error("[API /businesses/manual] Ingest failed:", getErrorMessage(error));

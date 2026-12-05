@@ -34,6 +34,9 @@ export const MAX_ATTEMPTS = 3;
 /** Wait before retry N (index = attempt number). */
 export const RETRY_DELAYS_MS = [0, 60_000, 120_000];
 
+/** 10-second cache for the queue panel's status counts (see stats()). */
+let statsCache: { at: number; data: Record<AuditJobStatus, number> } | null = null;
+
 export interface EnqueueInput {
   /** Present on pipeline jobs; screenshot-stage jobs queue without one. */
   businessId?: string;
@@ -44,6 +47,13 @@ export interface EnqueueInput {
    * filled in after the read via attachBusiness().
    */
   screenshots?: { googleId: string; facebookId: string | null };
+  /**
+   * SHA-256 of the Google screenshot bytes. A re-press of ADD TO QUEUE with
+   * the same image returns the existing job instead of queueing a second
+   * identical audit — the live queue showed the same business added again
+   * within seconds while the panel was still loading.
+   */
+  screenshotHash?: string;
   /** Defaults to AUDIT. A REPORT job only writes the AI report for an existing audit. */
   stage?: AuditJobStage;
 }
@@ -78,12 +88,34 @@ class JobQueueService {
         }
       }
 
+      // Same-image guard: an active job (or one finished in the last 6 hours)
+      // with the same Google screenshot returns as-is. FAILED/DEAD jobs do
+      // NOT block — pressing again after a real failure must still work.
+      if (input.screenshotHash) {
+        const recentDoneCutoff = new Date(Date.now() - 6 * 60 * 60 * 1000).toISOString();
+        const sameImage = await collection.findOne({
+          screenshotHash: input.screenshotHash,
+          $or: [
+            { status: { $in: ["QUEUED", "RUNNING"] } },
+            { status: "DONE", createdAt: { $gte: recentDoneCutoff } },
+          ],
+        });
+        if (sameImage) {
+          const found = sameImage as unknown as AuditJob;
+          logger.info(
+            `[JobQueue] Identical screenshot already ${found.status.toLowerCase()} as ${found.id}; not adding again.`
+          );
+          return found;
+        }
+      }
+
       const now = new Date().toISOString();
       const job: AuditJob = {
         id: randomUUID(),
         businessId: input.businessId ?? "",
         businessName: input.businessName ?? "New screenshot",
         screenshots: input.screenshots ?? null,
+        screenshotHash: input.screenshotHash ?? null,
         stage,
         status: "QUEUED",
         attempts: 0,
@@ -269,6 +301,12 @@ class JobQueueService {
    * worker pass, so a killed function can never strand a job.
    */
   async requeueStale(): Promise<number> {
+    // Fire-and-forget housekeeping: the terminal-job history (DONE/FAILED/
+    // DEAD) used to grow forever, and every status scan in this file costs
+    // more the bigger it gets. Pruning once every 10 minutes keeps the
+    // collection small, which keeps every queue query cheap.
+    void this.pruneOldJobs().catch(() => undefined);
+
     try {
       const collection = await getAuditJobsCollection();
       const cutoff = new Date(Date.now() - STALE_LOCK_MS).toISOString();
@@ -285,6 +323,39 @@ class JobQueueService {
       return stale.length;
     } catch (error) {
       logger.error("[JobQueue] Stale requeue failed:", getErrorMessage(error));
+      return 0;
+    }
+  }
+
+  /** Prune interval — one prune per 10 minutes, no matter the pass rate. */
+  private lastPruneAt = 0;
+
+  /**
+   * Deletes finished jobs (DONE/FAILED/DEAD) older than 24 hours. Their
+   * outcomes live in the pipeline/audit data — the queue only needs recent
+   * history for the panel and the Retry button. With no secondary indexes on
+   * Astra collections every status query scans the collection, so the queue
+   * must never accumulate years of rows.
+   */
+  private async pruneOldJobs(): Promise<number> {
+    const now = Date.now();
+    if (now - this.lastPruneAt < 10 * 60_000) return 0;
+    this.lastPruneAt = now;
+
+    try {
+      const collection = await getAuditJobsCollection();
+      const cutoff = new Date(now - 24 * 60 * 60 * 1000).toISOString();
+      const result = await collection.deleteMany({
+        status: { $in: ["DONE", "FAILED", "DEAD"] },
+        createdAt: { $lt: cutoff },
+      });
+      const deleted = result?.deletedCount ?? 0;
+      if (deleted > 0) {
+        logger.info(`[JobQueue] Pruned ${deleted} finished job(s) older than 24 hours.`);
+      }
+      return deleted;
+    } catch (error) {
+      logger.error("[JobQueue] Prune failed:", getErrorMessage(error));
       return 0;
     }
   }
@@ -310,16 +381,25 @@ class JobQueueService {
       DEAD: 0,
     };
 
+    // The console polls these counts every 20 seconds. The old version pulled
+    // EVERY matching document over the wire just to count them — with the
+    // thousand-job history that alone throttled the free-tier database and
+    // made the whole /api/jobs GET take 45 seconds. countDocuments counts
+    // server-side, and a short cache absorbs the polling cadence.
+    if (statsCache && Date.now() - statsCache.at < 10_000) {
+      return statsCache.data;
+    }
+
     try {
       const collection = await getAuditJobsCollection();
 
       await Promise.all(
         (Object.keys(empty) as AuditJobStatus[]).map(async (status) => {
-          const docs = await collection.find({ status }).toArray();
-          empty[status] = docs.length;
+          empty[status] = await collection.countDocuments({ status }, 50_000);
         })
       );
 
+      statsCache = { at: Date.now(), data: { ...empty } };
       return empty;
     } catch (error) {
       logger.error("[JobQueue] Stats failed:", getErrorMessage(error));
