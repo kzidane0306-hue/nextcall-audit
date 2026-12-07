@@ -19,8 +19,10 @@ const UpdateProspectSchema = z.object({
   isSuppressed: z.boolean().optional(),             
   suppressionReason: z.string().nullable().optional(),
   contactEmail: z.string().email("Invalid email address").nullable().optional(),
-  /** true = the operator sent the Facebook message; false = undo. */
+  /** true = the operator sent the shared social message; false = undo. */
   facebookSent: z.boolean().optional(),
+  /** Channel whose profile the operator opened before marking sent. */
+  facebookSentVia: z.enum(["facebook", "instagram", "linkedin", "tiktok", "youtube", "twitter", "other", "messenger"]).optional(),
   /** Manual Facebook page URL fix (validated before it is stored). */
   facebookUrl: z.string().min(1).nullable().optional(),
   /** Operator-edited version of the short Facebook message. */
@@ -66,7 +68,7 @@ export async function GET(
           preferredEmail: snap.preferredEmail || undefined,
           emails: snap.emails?.map(a => ({ address: a, type: 'UNKNOWN' as const, sourceUrl: '', sourceType: 'VISIBLE_TEXT' as const, confidence: 0 })) || undefined,
           booking: snap.bookingDetected ? { detected: true, url: snap.bookingUrl || undefined } : undefined,
-          socialProfiles: snap.socialPlatforms?.map(p => ({ platform: p as SocialProfile['platform'], url: '', sourceUrl: '', confidence: 0 })) || undefined,
+          socialProfiles: snap.socialProfiles?.map(s => ({ ...s, sourceUrl: "prospect snapshot", confidence: 0 })) || snap.socialPlatforms?.map(p => ({ platform: p as SocialProfile["platform"], url: "", sourceUrl: "", confidence: 0 })) || undefined,
           crawlMetadata: snap.crawlQuality ? { crawlQuality: snap.crawlQuality as CrawlMetadata['crawlQuality'], pagesAttempted: 0, pagesSuccessful: 0, pagesFailed: 0, pagesVisited: [], renderingRequired: false, crawlDurationMs: 0 } : undefined,
         } : undefined,
       };
@@ -130,7 +132,7 @@ export async function PATCH(
       return NextResponse.json({ error: "Invalid request" }, { status: 400 });
     }
 
-    const { status, priority, nextFollowUpAt, noteText, isSuppressed, suppressionReason, contactEmail, facebookSent, facebookUrl, facebookMessage } = parsed.data;
+    const { status, priority, nextFollowUpAt, noteText, isSuppressed, suppressionReason, contactEmail, facebookSent, facebookSentVia, facebookUrl, facebookMessage } = parsed.data;
 
     // Empty PATCH body signals "mark as viewed"
     if (
@@ -141,6 +143,7 @@ export async function PATCH(
       isSuppressed === undefined &&
       contactEmail === undefined &&
       facebookSent === undefined &&
+      facebookSentVia === undefined &&
       facebookUrl === undefined &&
       facebookMessage === undefined
     ) {
@@ -170,7 +173,7 @@ export async function PATCH(
         await prospectPersistenceService.setFacebookUrl(id, identity.url);
       }
     }
-    if (facebookSent === true) await prospectPersistenceService.markFacebookSent(id);
+    if (facebookSent === true) await prospectPersistenceService.markFacebookSent(id, facebookSentVia);
     if (facebookSent === false) await prospectPersistenceService.resetFacebookSent(id);
     if (facebookMessage) await prospectPersistenceService.updateFacebookMessage(id, facebookMessage);
     

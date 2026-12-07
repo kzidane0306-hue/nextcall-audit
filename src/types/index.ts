@@ -342,7 +342,10 @@ export interface BusinessSnapshot {
   emails?: string[];
   bookingDetected?: boolean;
   bookingUrl?: string | null;
+  /** Legacy platform-only snapshot; retained for old prospect rows. */
   socialPlatforms?: string[];
+  /** URLs are kept in new snapshots so social actions survive business cleanup. */
+  socialProfiles?: Array<{ platform: SocialProfile["platform"]; url: string }>;
   sourceProviders?: DiscoveryProviderName[];
   sources: string[];
   crawlQuality?: string | null;
@@ -390,6 +393,8 @@ export interface Prospect {
   facebookMessage?: string | null;
   /** When the operator sent the message on the page. */
   facebookSentAt?: string | null;
+  /** Social channel the operator opened when marking the shared message sent. */
+  facebookSentVia?: SocialProfile["platform"] | "messenger" | null;
 
   createdAt: string;
   updatedAt: string;

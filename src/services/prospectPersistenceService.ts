@@ -99,6 +99,7 @@ export class ProspectPersistenceService {
       bookingDetected: business.enrichment?.booking?.detected || false,
       bookingUrl: business.enrichment?.booking?.url || null,
       socialPlatforms: business.enrichment?.socialProfiles?.map(s => s.platform) || [],
+      socialProfiles: business.enrichment?.socialProfiles?.map(({ platform, url }) => ({ platform, url })) || [],
       sourceProviders: business.sourceProviders || [],
       sources: business.sources || [],
       crawlQuality: business.enrichment?.crawlMetadata?.crawlQuality || null,
@@ -620,8 +621,8 @@ logger.error(`[ProspectPersistenceService] Failed to update contact email for ${
     }
   }
 
-  /** The operator confirmed the message went out on the page. */
-  async markFacebookSent(id: string): Promise<void> {
+  /** The operator confirmed the message went out via a social channel. */
+  async markFacebookSent(id: string, sentVia: Prospect["facebookSentVia"] = "facebook"): Promise<void> {
     try {
       const collection = await getProspectsCollection();
       await collection.updateOne(
@@ -630,6 +631,7 @@ logger.error(`[ProspectPersistenceService] Failed to update contact email for ${
           $set: {
             facebookStatus: 'SENT',
             facebookSentAt: new Date().toISOString(),
+            facebookSentVia: sentVia ?? "facebook",
             updatedAt: new Date().toISOString(),
           },
         }
@@ -650,6 +652,7 @@ logger.error(`[ProspectPersistenceService] Failed to update contact email for ${
           $set: {
             facebookStatus: 'READY',
             facebookSentAt: null,
+            facebookSentVia: null,
             updatedAt: new Date().toISOString(),
           },
         }

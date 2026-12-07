@@ -15,6 +15,7 @@ import { Card, CardContent } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Trash2, Inbox, Search, X } from "lucide-react";
 import { FacebookIcon } from "@/components/ui/facebook-icon";
+import { SOCIAL_OUTREACH_LABELS, SocialOutreachPlatform } from "@/lib/socialOutreachLinks";
 import { logger } from "@/lib/logger";
 import { hasBeenEmailed, isProspectUnread } from "@/lib/pipelineReadState";
 import Link from "next/link";
@@ -390,7 +391,7 @@ export default function PipelineClient() {
                                         )}
                                         {(fbReady || fbSent) && (
                                             <span
-                                                title={fbSent ? "Facebook message already sent" : "Facebook message ready to copy and send"}
+                                                title={fbSent ? "Message already sent" : "Message ready to copy and send"}
                                                 className={`inline-flex items-center gap-1 text-[10px] px-1.5 py-0.5 rounded-full font-medium uppercase tracking-wide ${
                                                     fbSent
                                                         ? "bg-green-100 text-green-700"
@@ -398,7 +399,11 @@ export default function PipelineClient() {
                                                 }`}
                                             >
                                                 <FacebookIcon className="h-2.5 w-2.5" />
-                                                {fbSent ? "FB sent" : "FB message due"}
+                                                {fbSent
+                                                    ? p.facebookSentVia
+                                                        ? `Sent via ${SOCIAL_OUTREACH_LABELS[p.facebookSentVia as SocialOutreachPlatform]}`
+                                                        : "FB sent"
+                                                    : "FB message due"}
                                             </span>
                                         )}
                                     </div>
