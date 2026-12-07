@@ -45,8 +45,8 @@ const PIPELINE_VIEWS: PipelineView[] = [
     },
     {
         id: "FACEBOOK",
-        label: "FACEBOOK",
-        hint: "Businesses with a Facebook page waiting for their message — open one, copy the message, send it, mark it sent.",
+        label: "SOCIAL",
+        hint: "Businesses with a screenshot-verified Facebook page waiting for their message — open one, copy the message, send it from any of its social pages.",
     },
     {
         id: "OPENED",
@@ -316,7 +316,7 @@ export default function PipelineClient() {
                             {activeFilter === "DUE"
                                 ? "Nothing is due right now — every audit has been emailed and no follow-up has come round."
                                 : activeFilter === "FACEBOOK"
-                                ? "No Facebook messages waiting. Screenshot the About page of a business (with the address bar visible) and it lands here with a ready-to-copy message."
+                                ? "No social messages waiting. Screenshot the About page of a business (with the address bar visible) and it lands here with a ready-to-copy message."
                                 : activeFilter === "OPENED"
                                 ? "No opens recorded yet. Opens are logged by the 1x1 pixel in the email and by the provider's open webhook."
                                 : activeFilter === "CLICKED"
@@ -402,8 +402,8 @@ export default function PipelineClient() {
                                                 {fbSent
                                                     ? p.facebookSentVia
                                                         ? `Sent via ${SOCIAL_OUTREACH_LABELS[p.facebookSentVia as SocialOutreachPlatform]}`
-                                                        : "FB sent"
-                                                    : "FB message due"}
+                                                        : "Sent"
+                                                    : "Message due"}
                                             </span>
                                         )}
                                     </div>

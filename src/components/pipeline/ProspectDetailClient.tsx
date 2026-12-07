@@ -438,7 +438,7 @@ export default function ProspectDetailClient({ prospectId }: { prospectId: strin
             setData(prev => prev ? { ...prev, prospect: updatedProspect } : prev);
             patchCachedProspect(updatedProspect);
             if (sent) {
-                toast.success(`Marked as sent via ${SOCIAL_OUTREACH_LABELS[sentVia]}`, "It has left the Facebook box in the pipeline.");
+                toast.success(`Marked as sent via ${SOCIAL_OUTREACH_LABELS[sentVia]}`, "It has left the Social box in the pipeline.");
             } else {
                 toast.success("Marked as not sent");
             }
@@ -568,7 +568,7 @@ export default function ProspectDetailClient({ prospectId }: { prospectId: strin
                 {/* Left Column */}
                 <div className="lg:col-span-2 flex flex-col gap-6">
 
-                    {/* Facebook Outreach — deliberately ABOVE the audit: the whole
+                    {/* Social Media Outreach — deliberately ABOVE the audit: the whole
                         job is copy → open → send, and it must be zero effort. */}
                     {facebookUrl && facebookIdentity && (
                         <Card className="overflow-hidden border-[#1877f2]/25 shadow-sm">
@@ -580,7 +580,7 @@ export default function ProspectDetailClient({ prospectId }: { prospectId: strin
                                             <FacebookIcon className="h-4 w-4" />
                                         </span>
                                         <div>
-                                            <p className="text-sm font-semibold text-slate-900">Facebook Outreach</p>
+                                            <p className="text-sm font-semibold text-slate-900">Social Media Outreach</p>
                                             <p className="text-[11px] text-muted-foreground">Copy the message → open any of the pages below → paste and send.</p>
                                         </div>
                                     </div>
@@ -603,7 +603,7 @@ export default function ProspectDetailClient({ prospectId }: { prospectId: strin
                                             onChange={(e) => setFbMessageDraft(e.target.value)}
                                             rows={4}
                                             className="min-h-[92px] resize-y rounded-xl border-border bg-white text-sm leading-relaxed text-slate-800"
-                                            aria-label="Facebook message"
+                                            aria-label="Social message"
                                         />
                                         <div className="flex flex-wrap gap-2">
                                             <Button
@@ -684,13 +684,13 @@ export default function ProspectDetailClient({ prospectId }: { prospectId: strin
                                             </span>
                                         </div>
                                         <p className="text-[10px] text-muted-foreground/70">
-                                            On your phone the page opens in the browser; if Facebook offers the app, either works — paste the copied message into the page&apos;s chat.
+                                            Every button opens that network in your browser — paste the copied message into its chat or message box.
                                         </p>
                                     </>
                                 ) : (
                                     <div className="flex flex-col gap-3">
                                         <p className="text-xs text-muted-foreground">
-                                            No message written for this page yet — have the AI draft a short, personalized opener.
+                                            No message written yet — have the AI draft a short, personalized opener.
                                         </p>
                                         <Button
                                             onClick={() => handleGenerateFbMessage(false)}
@@ -705,7 +705,7 @@ export default function ProspectDetailClient({ prospectId }: { prospectId: strin
                                             ) : (
                                                 <>
                                                     <Sparkles className="h-4 w-4" />
-                                                    Generate Facebook message
+                                                    Generate message
                                                 </>
                                             )}
                                         </Button>
