@@ -290,7 +290,7 @@ export default function PipelineClient() {
                             >
                                 {view.label}
                                 <span className={`tabular-nums ${isActive ? "text-indigo-100" : "text-muted-foreground/60"}`}>
-                                    {count}
+                                    {count >= 1000 ? "1k+" : count}
                                 </span>
                             </button>
                         );

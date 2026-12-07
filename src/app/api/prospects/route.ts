@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
+import { TooManyDocumentsToCountError } from "@datastax/astra-db-ts";
 import { z } from "zod";
 import { persistenceService } from "@/services/persistenceService";
 import { prospectPersistenceService } from "@/services/prospectPersistenceService";
@@ -129,6 +130,21 @@ const STATUSES: PipelineStatus[] = [
 
 /** Counts are re-read at most once a minute; switching tabs costs nothing. */
 const COUNT_TTL_MS = 60_000;
+
+/**
+ * The Data API refuses to count past 1,000 rows (TooManyDocumentsToCountError),
+ * and the catch-all around every count here would turn that refusal into a
+ * misleading 0 — an overflowing box would read as empty. When a box overflows
+ * the cap, report the cap instead: the badge shows "1k+".
+ */
+async function capCount(promise: Promise<number>): Promise<number> {
+  try {
+    return await promise;
+  } catch (error) {
+    if (error instanceof TooManyDocumentsToCountError) return 1000;
+    return 0;
+  }
+}
 let countCache: { counts: Record<string, number>; at: number } | null = null;
 
 /**
@@ -504,12 +520,12 @@ async function loadCounts(): Promise<Record<string, number>> {
         collection.countDocuments({ pipelineStatus: status }, 1000).catch(() => 0)
       )
     ),
-    collection.countDocuments(filterForView("DUE"), 1000).catch(() => 0),
-    collection.countDocuments({ outreachState: "UNCONTACTED" }, 1000).catch(() => 0),
+    capCount(collection.countDocuments(filterForView("DUE"), 1000)),
+    capCount(collection.countDocuments({ outreachState: "UNCONTACTED" }, 1000)),
     countTracked("OPENED"),
     countTracked("CLICKED"),
-    collection.countDocuments({ facebookStatus: "READY" }, 1000).catch(() => 0),
-    collection.countDocuments(filterForView("INSTAGRAM"), 1000).catch(() => 0),
+    capCount(collection.countDocuments({ facebookStatus: "READY" }, 1000)),
+    capCount(collection.countDocuments(filterForView("INSTAGRAM"), 1000)),
   ]);
 
   const counts: Record<string, number> = {
