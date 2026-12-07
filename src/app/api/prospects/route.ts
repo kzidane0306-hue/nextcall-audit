@@ -325,6 +325,21 @@ function filterForView(view: string): Record<string, unknown> {
   // message has not been sent yet. Plain equality — the Data API evaluates
   // it reliably (legacy rows never carry the field, so they stay out).
   if (view === "FACEBOOK") return { facebookStatus: "READY" };
+  // The Instagram box: the same unsent-message pool narrowed to prospects
+  // whose social data includes an Instagram profile. Membership is read from
+  // the prospect's own snapshot — platform names on legacy rows, platform+url
+  // pairs on new rows — so the box never needs business-collection lookups.
+  // Marking the message sent (from ANY channel) flips facebookStatus to SENT,
+  // which removes the row from this box and the Facebook box at once.
+  if (view === "INSTAGRAM") {
+    return {
+      facebookStatus: "READY",
+      $or: [
+        { "businessSnapshot.socialProfiles.platform": "instagram" },
+        { "businessSnapshot.socialPlatforms": "instagram" },
+      ],
+    };
+  }
   if (view === "ALL") return {};
 
   if (STATUSES.includes(view as PipelineStatus)) {
@@ -483,7 +498,7 @@ async function loadCounts(): Promise<Record<string, number>> {
 
   const collection = await getProspectsCollection();
 
-  const [statusCounts, due, awaiting, opened, clicked, facebookReady] = await Promise.all([
+  const [statusCounts, due, awaiting, opened, clicked, facebookReady, instagramReady] = await Promise.all([
     Promise.all(
       STATUSES.map((status) =>
         collection.countDocuments({ pipelineStatus: status }, 1000).catch(() => 0)
@@ -494,6 +509,7 @@ async function loadCounts(): Promise<Record<string, number>> {
     countTracked("OPENED"),
     countTracked("CLICKED"),
     collection.countDocuments({ facebookStatus: "READY" }, 1000).catch(() => 0),
+    collection.countDocuments(filterForView("INSTAGRAM"), 1000).catch(() => 0),
   ]);
 
   const counts: Record<string, number> = {
@@ -502,6 +518,7 @@ async function loadCounts(): Promise<Record<string, number>> {
     OPENED: opened,
     CLICKED: clicked,
     FACEBOOK: facebookReady,
+    INSTAGRAM: instagramReady,
   };
 
   STATUSES.forEach((status, index) => {

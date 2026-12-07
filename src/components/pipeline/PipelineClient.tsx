@@ -49,6 +49,11 @@ const PIPELINE_VIEWS: PipelineView[] = [
         hint: "Businesses with a screenshot-verified Facebook page waiting for their message — open one, copy the message, send it from any of its social pages.",
     },
     {
+        id: "INSTAGRAM",
+        label: "INSTAGRAM",
+        hint: "The same unsent messages, narrowed to businesses whose website links an Instagram page — copy the message, open Instagram, send it. Sending from any channel clears this box and the Social box.",
+    },
+    {
         id: "OPENED",
         label: "OPENED",
         hint: "They opened the email — recorded by the tracking pixel and the provider's open webhook.",
@@ -317,6 +322,8 @@ export default function PipelineClient() {
                                 ? "Nothing is due right now — every audit has been emailed and no follow-up has come round."
                                 : activeFilter === "FACEBOOK"
                                 ? "No social messages waiting. Screenshot the About page of a business (with the address bar visible) and it lands here with a ready-to-copy message."
+                                : activeFilter === "INSTAGRAM"
+                                ? "No Instagram messages waiting. When a business website links an Instagram page, its audit shows up here (and in the Social box) until the message is sent from any channel."
                                 : activeFilter === "OPENED"
                                 ? "No opens recorded yet. Opens are logged by the 1x1 pixel in the email and by the provider's open webhook."
                                 : activeFilter === "CLICKED"
