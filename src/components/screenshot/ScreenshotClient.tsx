@@ -126,18 +126,23 @@ function timeAgo(iso: string): string {
 }
 
 /**
- * Shrinks a pasted screenshot before upload: max 1600px on the long edge,
+ * Shrinks a pasted screenshot before upload: max 1024px on the long edge,
  * JPEG. Text screenshots stay perfectly readable for the vision model, and
  * the stored base64 lands far below the database's document limits — which
  * is what makes instant queueing safe.
+ *
+ * 1024, not 1600: vision models bill by image patches (roughly pixels/28²), so
+ * a 1600px screenshot costs ~2.5x the tokens of a 1024px one — and the free
+ * tier is a hard 200k tokens per DAY (~40 screenshots at 1600px vs ~100 at
+ * 1024px). Accuracy on a Google/Facebook listing panel is unchanged.
  */
 async function compressForUpload(file: File): Promise<File> {
   try {
     if (!file.type.startsWith("image/")) return file;
     const bitmap = await createImageBitmap(file);
-    const maxDim = 1600;
+    const maxDim = 1024;
     const scale = Math.min(1, maxDim / Math.max(bitmap.width, bitmap.height));
-    if (scale === 1 && file.size <= 400_000) return file;
+    if (scale === 1 && file.size <= 250_000) return file;
 
     const canvas = document.createElement("canvas");
     canvas.width = Math.max(1, Math.round(bitmap.width * scale));

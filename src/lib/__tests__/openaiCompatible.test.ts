@@ -115,4 +115,28 @@ describe("OpenAICompatibleProvider (free fallback slot)", () => {
       .catch((e: unknown) => e);
     expect((err as ProviderError).kind).toBe("empty");
   });
+
+  it("turns reasoning off for hosts whose models think by default", async () => {
+    const mockFetch = vi.fn().mockImplementation(async () =>
+      new Response(JSON.stringify({ choices: [{ message: { content: "ok" } }] }), { status: 200 })
+    );
+    vi.stubGlobal("fetch", mockFetch);
+
+    await new OpenAICompatibleProvider(1).complete({ user: "hi", maxOutputTokens: 100 });
+    const groqBody = JSON.parse(String((mockFetch.mock.calls[0] as [string, RequestInit])[1].body));
+    expect(groqBody.reasoning_effort).toBe("none");
+
+    process.env.FREE1_BASE_URL = "https://integrate.api.nvidia.com/v1";
+    const nvidia = new OpenAICompatibleProvider(1);
+    await nvidia.complete({ user: "hi", maxOutputTokens: 100, thinking: "low" });
+    const nvidiaBody = JSON.parse(String((mockFetch.mock.calls[1] as [string, RequestInit])[1].body));
+    expect(nvidiaBody.reasoning_effort).toBe("low");
+
+    // A vendor that never heard of the field must not receive it.
+    process.env.FREE1_BASE_URL = "https://example.test/v1";
+    const other = new OpenAICompatibleProvider(1);
+    await other.complete({ user: "hi", maxOutputTokens: 100 });
+    const otherBody = JSON.parse(String((mockFetch.mock.calls[2] as [string, RequestInit])[1].body));
+    expect(otherBody.reasoning_effort).toBeUndefined();
+  });
 });

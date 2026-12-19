@@ -193,7 +193,7 @@ describe("facebookOutreachService.ensureFacebookMessage", () => {
     expect(mocks.updateFacebookMessage).not.toHaveBeenCalled();
   });
 
-  it("rejects a draft that uses dashes and ships the dash-free template", async () => {
+  it("rewrites an em dash as a comma instead of shipping the dash-heavy template", async () => {
     mocks.generateLLMResponse.mockResolvedValue(
       llmReply(GOOD_MESSAGE.replace("missed calls.", "missed calls — really."))
     );
@@ -203,6 +203,7 @@ describe("facebookOutreachService.ensureFacebookMessage", () => {
     expect(message).not.toMatch(/—/);
     expect(message).not.toMatch(/\s-\s/);
     expect(message).toMatch(/^Hey Acme Plumbing! 👋/);
+    expect(message).toContain("missed calls, really.");
     expect(message).toContain("3 days with 30 minutes of AI call time");
     expect(mocks.updateFacebookMessage).toHaveBeenCalledWith("p1", expect.any(String));
   });

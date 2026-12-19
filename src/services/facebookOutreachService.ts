@@ -430,6 +430,13 @@ function tidyMessage(raw: string): string {
   if (/^"[\s\S]*"$/.test(text)) text = text.slice(1, -1).trim();
   text = text.replace(/\\n/g, "\n").replace(/\r/g, "");
   text = text.replace(/\n{3,}/g, "\n\n");
+
+  // Models reach for em/en dashes even when told not to. Rewrite them as
+  // commas instead of rejecting the whole draft and shipping the generic
+  // template — the final message still contains no dash.
+  text = text.replace(/\s*[\u2014\u2013]\s*/g, ", ");
+  text = text.replace(/\s+,/g, ",").replace(/,\s*,/g, ",").replace(/,\s*\./g, ".");
+
   return text.trim();
 }
 

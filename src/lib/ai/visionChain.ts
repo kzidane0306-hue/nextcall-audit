@@ -102,8 +102,9 @@ function rotatedProviders(): VisionProvider[] {
  * ------------------------------------------------------------------------- */
 
 const COOLDOWN_RATE_LIMIT_DEFAULT_MS = 30_000;
-const COOLDOWN_RATE_LIMIT_MIN_MS = 10_000;
-const COOLDOWN_RATE_LIMIT_MAX_MS = 60_000;
+/** Bounds for an honoured "try again in …" hint. */
+const COOLDOWN_HINT_MIN_MS = 10_000;
+const COOLDOWN_HINT_MAX_MS = 6 * 60 * 60_000;
 const COOLDOWN_UNAVAILABLE_MS = 60_000;
 const COOLDOWN_AUTH_MS = 10 * 60_000;
 
@@ -132,29 +133,41 @@ function classifyFailure(status: number | null, message: string): VisionFailureK
 }
 
 /**
+ * Reads the provider's own retry hint: "try again in 2m43.728s",
+ * "try again in 1h30m", "try again in 6.5s". Returns null when there is none.
+ */
+function parseRetryHintMs(message: string): number | null {
+  const hint = /try again in\s+((?:\d+(?:\.\d+)?\s*[hms]\s*)+)/i.exec(message);
+  if (!hint) return null;
+
+  let ms = 0;
+  for (const part of hint[1].matchAll(/(\d+(?:\.\d+)?)\s*([hms])/gi)) {
+    const value = Number(part[1]);
+    const unit = part[2].toLowerCase();
+    ms += unit === "h" ? value * 3_600_000 : unit === "m" ? value * 60_000 : value * 1000;
+  }
+  return ms > 0 ? ms : null;
+}
+
+/**
  * How long to park a provider after a failure.
- *   rate limit  — a per-minute cap clears in seconds (honour the provider's
- *                 "try again in Xs" hint, clamped to 10-60 s), but a per-DAY
- *                 token cap ("tokens per day (TPD): Limit 200000") will not
- *                 clear for hours — park it for an hour so the worker stops
- *                 hammering a quota that cannot recover
+ *   rate limit  — honour the provider's own "try again in …" hint: a per-minute
+ *                 cap is seconds away, but Groq's daily token cap (TPD) answers
+ *                 "try again in 2m43s" while the rolling window frees up — the
+ *                 old code saw "TPD" and parked for a full hour, stalling the
+ *                 whole queue. No hint + daily cap → an hour.
  *   unavailable — 60 s (NVIDIA's 503 "safety screening" outages last minutes)
  *   auth        — 10 min (a bad key does not fix itself)
  *   bad image   — 0: the next screenshot is a different image
  */
 function cooldownMsFor(kind: VisionFailureKind, message: string): number {
   if (kind === "rate-limit") {
-    if (/tokens?\s+per\s+day|\bTPD\b|\bRPD\b|per\s+day/i.test(message)) {
-      const hours = /try again in\s*(\d+(?:\.\d+)?)\s*h/i.exec(message);
-      if (hours) {
-        return Math.min(6 * 60 * 60_000, Math.max(10 * 60_000, Math.round(Number(hours[1]) * 3600_000)));
-      }
-      return 60 * 60_000;
+    const hint = parseRetryHintMs(message);
+    if (hint !== null) {
+      return Math.min(COOLDOWN_HINT_MAX_MS, Math.max(COOLDOWN_HINT_MIN_MS, Math.round(hint)));
     }
-    const hint = /try again in\s*(\d+(?:\.\d+)?)\s*s/i.exec(message);
-    if (hint) {
-      const ms = Math.round(Number(hint[1]) * 1000);
-      return Math.min(COOLDOWN_RATE_LIMIT_MAX_MS, Math.max(COOLDOWN_RATE_LIMIT_MIN_MS, ms));
+    if (/tokens?\s+per\s+day|\bTPD\b|\bRPD\b|per\s+day/i.test(message)) {
+      return 60 * 60_000;
     }
     return COOLDOWN_RATE_LIMIT_DEFAULT_MS;
   }

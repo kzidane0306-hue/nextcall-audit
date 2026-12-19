@@ -153,6 +153,18 @@ export class OpenAICompatibleProvider implements LLMProvider {
       body.response_format = { type: "json_object" };
     }
 
+    // Reasoning models (NVIDIA's nemotron-3.5 family, Groq's gpt-oss) spend
+    // the whole max_tokens on `reasoning_content` and return `content: null`
+    // unless thinking is switched off — that is where the gateway's "empty
+    // completion" failures came from (46 of them, and every audit report
+    // retry). Both vendors accept `reasoning_effort`, so map our `thinking`
+    // flag onto it. Other vendors may reject the field, so it is only sent to
+    // hosts known to support it.
+    const host = hostOf(this.baseUrl);
+    if (host.endsWith("api.nvidia.com") || host.endsWith("api.groq.com")) {
+      body.reasoning_effort = req.thinking === "low" ? "low" : "none";
+    }
+
     let res: Response;
     try {
       res = await fetch(`${this.baseUrl}/chat/completions`, {
