@@ -22,7 +22,6 @@ const FollowUpSchema = z.object({
     "ASK_INTEREST",
     "ASK_PERMISSION",
     "OFFER_AUDIT",
-    "OFFER_DEMO",
     "ASK_QUICK_QUESTION",
     "OPEN_ENDED_REPLY",
     "CLOSE_LOOP",
@@ -65,7 +64,7 @@ export class AIFollowupService {
       sequenceAngle =
         "Follow-up #2: Different angle. Focus on a practical benefit of NextCall (e.g., 24/7 lead capture, appointment scheduling) without repeating the first email.";
       callToActionOptions =
-        "Ask if they would be open to seeing how an AI receptionist could work for their specific business, or if a quick demo would be useful. (Use ctaType: ASK_PERMISSION or OFFER_DEMO)";
+        "Ask if they would be open to seeing how an AI receptionist could work for their specific business, or offer to resend the full audit report. Never offer a live call, meeting, screen share, walkthrough, or any product preview: the only things on offer are the free audit and the 3-day free trial. (Use ctaType: ASK_PERMISSION or OFFER_AUDIT)";
     } else if (currentStage === 3) {
       sequenceAngle =
         "Follow-up #3: Short, low-pressure final check-in. Keep it very brief.";

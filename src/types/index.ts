@@ -417,13 +417,12 @@ export type OutreachType = 'INITIAL' | 'FOLLOW_UP';
 export type EmailProviderName = 'mailgun' | 'mailtop' | 'resend';
 export type OutreachStage = 0 | 1 | 2 | 3 | 4; // 0=Initial, 1-3=Followups, 4=CloseLoop
 
-export type CTAType = 
-  | 'ASK_INTEREST' 
-  | 'ASK_PERMISSION' 
-  | 'OFFER_AUDIT' 
-  | 'OFFER_DEMO' 
-  | 'ASK_QUICK_QUESTION' 
-  | 'OPEN_ENDED_REPLY' 
+export type CTAType =
+  | 'ASK_INTEREST'
+  | 'ASK_PERMISSION'
+  | 'OFFER_AUDIT'
+  | 'ASK_QUICK_QUESTION'
+  | 'OPEN_ENDED_REPLY'
   | 'CLOSE_LOOP';
 
 export type DeliveryStatus = 'ACCEPTED' | 'DELIVERED' | 'BOUNCED' | 'COMPLAINED' | 'FAILED';

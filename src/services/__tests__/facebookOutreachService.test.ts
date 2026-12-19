@@ -7,6 +7,7 @@ const mocks = vi.hoisted(() => ({
   getProspectById: vi.fn(),
   updateFacebookMessage: vi.fn(),
   getBusinessById: vi.fn(),
+  getLatestAudit: vi.fn(),
 }));
 
 vi.mock("@/lib/ai", () => ({
@@ -26,10 +27,18 @@ vi.mock("@/services/persistenceService", () => ({
   },
 }));
 
+vi.mock("@/services/auditPersistenceService", () => ({
+  auditPersistenceService: {
+    getLatestAudit: mocks.getLatestAudit,
+  },
+}));
+
 const business = {
   id: "b1",
   name: "Acme Plumbing",
   categories: ["Plumber"],
+  rating: 4.9,
+  reviewCount: 212,
   location: { city: "Sandy", state: "UT" },
   metadata: { facebookUrl: "https://www.facebook.com/acmeplumbing" },
   sources: [],
@@ -43,6 +52,21 @@ const prospect = {
   facebookStatus: "READY",
   facebookMessage: null,
 } as unknown as Prospect;
+
+/** A message that satisfies every hard rule in the validator (under 130 words). */
+const GOOD_MESSAGE = [
+  "Hey Acme Plumbing! 👋",
+  "",
+  "I came across your business while researching local plumbing companies in Sandy. Your 4.9 rating across 212 reviews shows you've built a solid reputation.",
+  "",
+  "I wanted to reach out because there's one thing that can quietly cost plumbing businesses customers: missed calls.",
+  "",
+  "When plumbers are under a sink or out on a job, calls can easily go unanswered. And those callers might end up contacting another plumber.",
+  "",
+  "That's exactly what we built NextCall for. It's an AI receptionist that answers your calls 24/7, handles inquiries, captures leads, and books appointments.",
+  "",
+  "You can try it free for 3 days with 30 minutes of AI call time. I've put together a free audit of your online presence. Would you like me to send it over?",
+].join("\n");
 
 function llmReply(message: string) {
   return {
@@ -58,51 +82,63 @@ beforeEach(() => {
   mocks.getProspectById.mockReset();
   mocks.updateFacebookMessage.mockReset();
   mocks.getBusinessById.mockReset();
+  mocks.getLatestAudit.mockReset();
 
   mocks.getProspectById.mockResolvedValue(prospect);
   mocks.getBusinessById.mockResolvedValue(business);
   mocks.updateFacebookMessage.mockResolvedValue(undefined);
+  mocks.getLatestAudit.mockResolvedValue(null);
 });
 
 describe("facebookOutreachService.ensureFacebookMessage", () => {
   it("keeps a good cold draft and saves it on the prospect", async () => {
-    mocks.generateLLMResponse.mockResolvedValue(
-      llmReply(
-        "Hey Acme Plumbing! 👋\n\nI came across your business while researching local plumbing companies in Sandy. I noticed a few things that might be worth a quick look.\n\nI put together a quick audit for Acme Plumbing. Would you be open to seeing it?"
-      )
-    );
+    mocks.generateLLMResponse.mockResolvedValue(llmReply(GOOD_MESSAGE));
 
     const message = await facebookOutreachService.ensureFacebookMessage("p1");
 
     expect(message).toContain("Hey Acme Plumbing! 👋");
-    expect(message).toContain("audit for Acme Plumbing");
+    expect(message).toContain("NextCall");
+    expect(message).toContain("3 days");
+    expect(message).toContain("30 minutes");
     expect(mocks.updateFacebookMessage).toHaveBeenCalledWith("p1", expect.any(String));
-    expect(mocks.generateLLMResponse).toHaveBeenCalledTimes(1);
   });
 
-  it("rejects a familiar NextCall pitch and ships the deterministic template instead", async () => {
-    // The old style: assumes a relationship, names gaps, pitches NextCall.
+  it("rejects a draft that skips the 3-day trial and ships the template instead", async () => {
+    mocks.generateLLMResponse.mockResolvedValue(
+      llmReply(GOOD_MESSAGE.replace("You can try it free for 3 days with 30 minutes of AI call time. ", ""))
+    );
+
+    const message = await facebookOutreachService.ensureFacebookMessage("p1");
+
+    expect(message).toContain("3 days");
+    expect(message).toContain("30 minutes");
+    expect(message).toContain("NextCall");
+    expect(mocks.updateFacebookMessage).toHaveBeenCalledWith("p1", expect.any(String));
+  });
+
+  it("rejects a draft with absolute claims and ships the safe template", async () => {
     mocks.generateLLMResponse.mockResolvedValue(
       llmReply(
-        "Your 4.9/5 rating is impressive! I noticed your business doesn't have online booking, which could be a missed opportunity. NextCall is an AI receptionist that answers calls 24/7 and can help with booking. Would you like to see how it could help your customers?"
+        "Hey Acme Plumbing! 👋\n\nI called your phone system and you are losing customers because you miss calls. There is no online booking. NextCall is an AI receptionist. Try it free for 3 days with 30 minutes of AI call time. Worth a look?"
       )
     );
 
     const message = await facebookOutreachService.ensureFacebookMessage("p1");
 
-    expect(message).toMatch(/^Hey Acme Plumbing! 👋/);
-    expect(message).toMatch(/audit for Acme Plumbing/i);
-    expect(message).not.toMatch(/nextcall/i);
-    expect(message).not.toMatch(/doesn't have/i);
-    expect(message).not.toMatch(/missed opportunity/i);
-    expect(message).not.toMatch(/receptionist/i);
-    expect(mocks.updateFacebookMessage).toHaveBeenCalledWith("p1", expect.any(String));
+    expect(message).not.toMatch(/you are losing/i);
+    expect(message).not.toMatch(/phone system/i);
+    expect(message).not.toMatch(/there is no online booking/i);
+    expect(message).toContain("3 days");
+    expect(message).toContain("30 minutes");
   });
 
   it("lets a personalized hook pass and accepts a business named with 24/7", async () => {
     const locksmith = {
       ...business,
       name: "24/7 Mobile Locksmith - Tampa",
+      categories: ["Locksmith"],
+      rating: 4.7,
+      reviewCount: 776,
       metadata: { facebookUrl: "https://www.facebook.com/247mobilelocksmith" },
     } as unknown as Business;
     mocks.getBusinessById.mockResolvedValue(locksmith);
@@ -113,7 +149,19 @@ describe("facebookOutreachService.ensureFacebookMessage", () => {
 
     mocks.generateLLMResponse.mockResolvedValue(
       llmReply(
-        "Hey 24/7 Mobile Locksmith - Tampa! 👋\n\nI came across your business while researching local locksmith companies in Tampa. Your 776 reviews at 4.7 stars caught my eye, which is not easy to build. I noticed a few small things that might be worth a quick look.\n\nI put together a quick audit for 24/7 Mobile Locksmith - Tampa. Would you be open to seeing it?"
+        [
+          "Hey 24/7 Mobile Locksmith - Tampa! 👋",
+          "",
+          "I came across your business while researching local locksmith companies in Tampa. Your 4.7 rating across 776 reviews is not easy to build.",
+          "",
+          "I wanted to reach out because there's one thing that can quietly cost locksmith businesses customers: missed calls.",
+          "",
+          "When a technician is on a lockout at 2am, urgent calls can easily go unanswered. And those callers might end up contacting another locksmith.",
+          "",
+          "That's exactly what we built NextCall for. It's an AI receptionist that answers your calls 24/7, handles inquiries, captures leads, and books appointments.",
+          "",
+          "Try it free for 3 days with 30 minutes of AI call time. I've put together a free audit of your online presence. Would you like me to send it over?",
+        ].join("\n")
       )
     );
 
@@ -121,18 +169,21 @@ describe("facebookOutreachService.ensureFacebookMessage", () => {
 
     expect(message).toContain("Hey 24/7 Mobile Locksmith - Tampa! 👋");
     expect(message).toContain("776 reviews");
-    expect(message).toContain("audit for 24/7 Mobile Locksmith");
+    expect(message).toContain("3 days");
     expect(mocks.updateFacebookMessage).toHaveBeenCalledWith("p1", expect.any(String));
   });
 
-  it("returns null when neither the prospect nor the business carries a page URL", async () => {
+  it("returns null when the prospect has no outreach channel at all", async () => {
     mocks.getProspectById.mockResolvedValue({
       ...prospect,
       facebookUrl: null,
+      contactEmail: null,
+      businessSnapshot: {},
     } as unknown as Prospect);
     mocks.getBusinessById.mockResolvedValue({
       ...business,
       metadata: {},
+      enrichment: {},
     } as unknown as Business);
 
     const message = await facebookOutreachService.ensureFacebookMessage("p1");
@@ -144,9 +195,7 @@ describe("facebookOutreachService.ensureFacebookMessage", () => {
 
   it("rejects a draft that uses dashes and ships the dash-free template", async () => {
     mocks.generateLLMResponse.mockResolvedValue(
-      llmReply(
-        "Hey Acme Plumbing! 👋\n\nI came across your business while researching local plumbing companies in Sandy. Your 4.7 rating across 200 reviews caught my eye.\n\nI put together a quick audit for Acme Plumbing — would you be open to seeing it?"
-      )
+      llmReply(GOOD_MESSAGE.replace("missed calls.", "missed calls — really."))
     );
 
     const message = await facebookOutreachService.ensureFacebookMessage("p1");
@@ -154,29 +203,43 @@ describe("facebookOutreachService.ensureFacebookMessage", () => {
     expect(message).not.toMatch(/—/);
     expect(message).not.toMatch(/\s-\s/);
     expect(message).toMatch(/^Hey Acme Plumbing! 👋/);
-    expect(message).toMatch(/audit for Acme Plumbing/);
+    expect(message).toContain("3 days with 30 minutes of AI call time");
     expect(mocks.updateFacebookMessage).toHaveBeenCalledWith("p1", expect.any(String));
   });
 
-  it("reuses the stored message and only rewrites it when force is set", async () => {
-    const stored = (await import("@/types"), {
-      ...prospect,
-      facebookMessage: "Hey Acme Plumbing! 👋 stored draft",
-    } as unknown as Prospect);
-    mocks.getProspectById.mockResolvedValue(stored);
+  it("rejects a draft that offers a demo and ships the audit CTA instead", async () => {
+    const demoDraft = GOOD_MESSAGE.replace(
+      "I've put together a free audit of your online presence. Would you like me to send it over?",
+      "Would you be open to a quick demo?"
+    );
+    mocks.generateLLMResponse.mockResolvedValue(llmReply(demoDraft));
 
     const message = await facebookOutreachService.ensureFacebookMessage("p1");
-    expect(message).toBe("Hey Acme Plumbing! 👋 stored draft");
+
+    // There is no demo product — only the audit and the free trial.
+    expect(message).not.toMatch(/demo/i);
+    expect(message).toContain("free audit");
+  });
+
+  it("reuses the stored message and only rewrites it when force is set", async () => {
+    mocks.getProspectById.mockResolvedValue({
+      ...prospect,
+      facebookMessage: GOOD_MESSAGE,
+    } as unknown as Prospect);
+
+    const message = await facebookOutreachService.ensureFacebookMessage("p1");
+    expect(message).toBe(GOOD_MESSAGE);
     expect(mocks.generateLLMResponse).not.toHaveBeenCalled();
 
-    mocks.generateLLMResponse.mockResolvedValue(
-      llmReply(
-        "Hey Acme Plumbing! 👋\n\nI came across your business while researching local plumbing companies in Sandy. A few things on your online presence might be worth a quick look.\n\nI put together a quick audit for Acme Plumbing. Would you be open to seeing it?"
-      )
+    const freshDraft = GOOD_MESSAGE.replace(
+      "I've put together a free audit of your online presence. Would you like me to send it over?",
+      "Can I send over the audit report?"
     );
+    mocks.generateLLMResponse.mockResolvedValue(llmReply(freshDraft));
 
     const fresh = await facebookOutreachService.ensureFacebookMessage("p1", { force: true });
-    expect(fresh).not.toBe("Hey Acme Plumbing! 👋 stored draft");
+    expect(fresh).not.toBe(GOOD_MESSAGE);
+    expect(fresh).toContain("Can I send over the audit report?");
     expect(mocks.generateLLMResponse).toHaveBeenCalledTimes(1);
     expect(mocks.updateFacebookMessage).toHaveBeenCalledWith("p1", expect.any(String));
   });

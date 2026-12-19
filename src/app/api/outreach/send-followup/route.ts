@@ -18,7 +18,7 @@ const SendFollowUpSchema = z.object({
   subject: z.string().min(5),
   body: z.string().min(50),
   stage: z.number().int().min(1).max(4),
-  ctaType: z.enum(["ASK_INTEREST", "ASK_PERMISSION", "OFFER_AUDIT", "OFFER_DEMO", "ASK_QUICK_QUESTION", "OPEN_ENDED_REPLY", "CLOSE_LOOP"]),
+  ctaType: z.enum(["ASK_INTEREST", "ASK_PERMISSION", "OFFER_AUDIT", "ASK_QUICK_QUESTION", "OPEN_ENDED_REPLY", "CLOSE_LOOP"]),
   angle: z.string().min(5),
 });
 

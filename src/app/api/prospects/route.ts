@@ -16,6 +16,11 @@ import {
   getProspectsCollection,
 } from "@/lib/db";
 import { getErrorMessage } from "@/lib/errors";
+import {
+  filterForView,
+  invalidatePipelineCache,
+  loadPipelinePage,
+} from "@/lib/pipelineCache";
 
 const CreateProspectSchema = z.object({
   businessId: z.string().min(1),
@@ -74,6 +79,9 @@ export async function POST(request: NextRequest) {
       await prospectPersistenceService.setFacebookUrl(prospect.id, facebookPageUrl);
     }
 
+    // The list cache must not hide the new row.
+    invalidatePipelineCache();
+
     // In-app feed: a new prospect is the moment the pipeline list changes.
     await notificationService.notify({
       type: "PROSPECT_ADDED",
@@ -115,6 +123,12 @@ export async function POST(request: NextRequest) {
  */
 const DEFAULT_LIMIT = 100;
 const MAX_LIMIT = 200;
+/**
+ * Ceiling for the in-JavaScript search fallback. Astra's Data API rejects
+ * `$regex`, so name search degrades to a scan of the collections; the pipeline
+ * is far above the old 200-document window, which hid most prospects.
+ */
+const MAX_SCAN_LIMIT = 5000;
 
 /** Every status the pipeline can hold, so ALL can be summed without a full scan. */
 const STATUSES: PipelineStatus[] = [
@@ -214,6 +228,9 @@ export async function GET(request: NextRequest) {
     // The page and the box counts do not depend on each other.
     const [page, counts] = await Promise.all([loadPage(view, limit), loadCounts()]);
     const enriched = await enrich(page);
+    // Off the response path: the next name search reads the index instead of
+    // scanning the pipeline again.
+    warmSearchIndex();
 
     return NextResponse.json({
       prospects: enriched,
@@ -230,92 +247,150 @@ export async function GET(request: NextRequest) {
   }
 }
 
-/** Escapes user input so it can be embedded in a $regex filter verbatim. */
-function escapeRegExp(q: string): string {
-  return q.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+type SearchIndexEntry = { id: string; text: string };
+
+type SearchIndex = { builtAt: number; entries: SearchIndexEntry[] };
+
+const SEARCH_INDEX_TTL_MS = 10 * 60 * 1000;
+/** Rows per background walk step — keeps every query inside the 45 s budget. */
+const SEARCH_WALK_ROWS = 200;
+let searchIndex: SearchIndex | null = null;
+let searchIndexBuild: Promise<SearchIndex> | null = null;
+
+/** Lowercased haystack of every field the operator can reasonably type. */
+function searchText(row: ProspectRow): string {
+  const snap = (row.businessSnapshot ?? {}) as {
+    name?: string;
+    preferredEmail?: string;
+    emails?: string[];
+  };
+  return [
+    row.contactEmail,
+    snap.name,
+    snap.preferredEmail,
+    ...(Array.isArray(snap.emails) ? snap.emails : []),
+  ]
+    .filter(Boolean)
+    .map((value) => String(value).toLowerCase())
+    .join(" \u0000 ");
 }
 
 /**
- * Name / email search over the whole pipeline: matches business names and
- * any discovered email on the businesses collection, plus the prospect's own
- * contact email and snapshot email/name fields, then loads those prospects.
- * If the Data API rejects a regex filter, falls back to scanning the newest
- * rows in JavaScript — a degraded but working search.
+ * Walks the pipeline in 200-row steps and publishes the index after each one.
+ *
+ * A single read of the whole collection takes ~50 s — past the 45 s command
+ * timeout — so the old one-shot scan never finished and name search always
+ * came back empty. Stepwise, every query stays around 4-7 s and a search
+ * typed while the walk is still running answers from the rows indexed so far.
  */
-async function searchPage(q: string, limit: number): Promise<ProspectRow[]> {
-  const rx = { $regex: escapeRegExp(q), $options: "i" };
+async function buildSearchIndex(): Promise<SearchIndex> {
+  const collection = await getProspectsCollection();
+  const projection = {
+    _id: 1,
+    id: 1,
+    contactEmail: 1,
+    "businessSnapshot.name": 1,
+    "businessSnapshot.preferredEmail": 1,
+    "businessSnapshot.emails": 1,
+  } as const;
 
-  try {
-    const businesses = await getBusinessesCollection();
-    const bizDocs = (await businesses
-      .find(
-        {
-          $or: [
-            { name: rx },
-            { "enrichment.preferredEmail": rx },
-            { "enrichment.emails.address": rx },
-          ],
-        },
-        { limit: 100, projection: { id: true } }
+  const entries: SearchIndexEntry[] = [];
+  const seen = new Set<string>();
+
+  for (let skip = 0; skip < MAX_SCAN_LIMIT; skip += SEARCH_WALK_ROWS) {
+    // A sorted find is truncated at 50 documents, so each step is 4 slices.
+    const offsets: number[] = [];
+    for (let i = 0; i < SEARCH_WALK_ROWS; i += 50) offsets.push(skip + i);
+
+    const slices = await Promise.all(
+      offsets.map((offset) =>
+        collection
+          .find({}, { sort: { createdAt: -1 }, skip: offset, limit: 50, projection })
+          .toArray()
       )
-      .toArray()) as unknown as { id?: string }[];
-
-    const ids = bizDocs.map((doc) => doc.id).filter(Boolean) as string[];
-
-    const or: Record<string, unknown>[] = [
-      { contactEmail: rx },
-      { "businessSnapshot.preferredEmail": rx },
-      { "businessSnapshot.emails": rx },
-      { "businessSnapshot.name": rx },
-    ];
-    for (const group of chunk(ids)) or.push({ businessId: { $in: group } });
-
-    const collection = await getProspectsCollection();
-    return (await collection
-      .find({ $or: or }, { sort: { createdAt: -1 }, limit })
-      .toArray()) as unknown as ProspectRow[];
-  } catch (error) {
-    logger.warn(
-      `[API /prospects] Regex search unavailable, scanning recent rows instead: ${getErrorMessage(error)}`
     );
+    const rows = slices.flat() as unknown as (ProspectRow & { _id?: string; id?: string })[];
+    if (rows.length === 0) break;
+
+    for (const row of rows) {
+      const id = String(row.id ?? row._id ?? "");
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      const text = searchText(row);
+      if (text) entries.push({ id, text });
+    }
+
+    // Publish progress: searches work against a growing index, not nothing.
+    searchIndex = { builtAt: Date.now(), entries: [...entries] };
+    if (rows.length < SEARCH_WALK_ROWS) break;
   }
 
-  // Degraded path: scan the newest rows and match in JavaScript.
-  const collection = await getProspectsCollection();
-  const rows = (await collection
-    .find({}, { sort: { createdAt: -1 }, limit: 200 })
-    .toArray()) as unknown as ProspectRow[];
-  const needle = q.toLowerCase();
-  return rows.filter((row) => {
-    const snap = (row.businessSnapshot ?? {}) as {
-      name?: string;
-      preferredEmail?: string;
-      emails?: string[];
-    };
-    return [
-      row.contactEmail,
-      snap.name,
-      snap.preferredEmail,
-      ...(Array.isArray(snap.emails) ? snap.emails : []),
-    ]
-      .filter(Boolean)
-      .some((value) => String(value).toLowerCase().includes(needle));
-  });
+  const built: SearchIndex = { builtAt: Date.now(), entries };
+  searchIndex = built;
+  return built;
 }
 
+async function getSearchIndex(): Promise<SearchIndexEntry[]> {
+  if (searchIndex && Date.now() - searchIndex.builtAt < SEARCH_INDEX_TTL_MS) {
+    return searchIndex.entries;
+  }
+  if (!searchIndexBuild) {
+    searchIndexBuild = buildSearchIndex().finally(() => {
+      searchIndexBuild = null;
+    });
+  }
+  try {
+    return (await searchIndexBuild).entries;
+  } catch (error) {
+    logger.warn(`[API /prospects] Search index build failed: ${getErrorMessage(error)}`);
+    // A stale or partial index still answers; only a first-ever failure is empty.
+    return searchIndex?.entries ?? [];
+  }
+}
+
+/**
+ * Builds the index off the request path so the first search is instant.
+ * The list endpoint calls this; failures are logged inside getSearchIndex.
+ */
+function warmSearchIndex(): void {
+  if (searchIndex && Date.now() - searchIndex.builtAt < SEARCH_INDEX_TTL_MS) return;
+  void getSearchIndex();
+}
+
+/**
+ * Name / email search over the pipeline.
+ *
+ * The Data API does not support `$regex` (it answers "Unsupported filter
+ * operator '$regex'"), so there is no server-side text search to try: the
+ * match runs against the background-built index, then the matching prospects
+ * are loaded by id.
+ */
+async function searchPage(q: string, limit: number): Promise<ProspectRow[]> {
+  const needle = q.toLowerCase();
+  const entries = await getSearchIndex();
+
+  const ids = entries.filter((entry) => entry.text.includes(needle)).map((entry) => entry.id);
+  if (ids.length === 0) return [];
+
+  const collection = await getProspectsCollection();
+  const rows = (await collection
+    .find({ id: { $in: ids.slice(0, limit) } }, { limit })
+    .toArray()) as unknown as ProspectRow[];
+
+  return rows.sort((a, b) => String(b.createdAt ?? "").localeCompare(String(a.createdAt ?? "")));
+}
+
+/**
+ * The boxes are paged straight from Astra (lib/pipelineCache): a bounded,
+ * newest-first page of 50-row slices. OPENED and CLICKED are read from the
+ * outreach records the webhooks and the tracking pixel update.
+ */
 async function loadPage(view: string, limit: number): Promise<ProspectRow[]> {
   if (view === "OPENED" || view === "CLICKED") {
     return loadTrackedPage(view, limit);
   }
 
-  const collection = await getProspectsCollection();
-  // Newest first: the operator adds audits all day, and an unsorted Find
-  // returns an arbitrary slab of the collection — which is exactly how fresh
-  // prospects used to vanish from the Pipeline (it showed 100 of 680).
-  const rows = await collection
-    .find(filterForView(view), { sort: { createdAt: -1 }, limit })
-    .toArray();
-  return rows as unknown as ProspectRow[];
+  return (await loadPipelinePage(view, limit)) as unknown as ProspectRow[];
 }
 
 /**
@@ -324,46 +399,10 @@ async function loadPage(view: string, limit: number): Promise<ProspectRow[]> {
  * DUE NOW is "what I still owe today": audits that are ready but have never
  * been emailed, plus follow-ups due today or overdue. OPENED and CLICKED come
  * from the outreach records the webhooks and the tracking pixel update.
+ *
+ * The filter definitions live in lib/pipelineCache so the box list and the box
+ * count can never disagree; OPENED/CLICKED are handled by loadTrackedPage.
  */
-function filterForView(view: string): Record<string, unknown> {
-  if (view === "DUE") {
-    return {
-      $or: [
-        { outreachState: "UNCONTACTED" },
-        { nextFollowUpAt: { $lte: utcToday() } },
-      ],
-    };
-  }
-
-  if (view === "AWAITING") return { outreachState: "UNCONTACTED" };
-  if (view === "EMAILED") return { outreachState: { $ne: "UNCONTACTED" } };
-  // The Facebook box: prospects whose Facebook page is known and whose
-  // message has not been sent yet. Plain equality — the Data API evaluates
-  // it reliably (legacy rows never carry the field, so they stay out).
-  if (view === "FACEBOOK") return { facebookStatus: "READY" };
-  // The Instagram box: the same unsent-message pool narrowed to prospects
-  // whose social data includes an Instagram profile. Membership is read from
-  // the prospect's own snapshot — platform names on legacy rows, platform+url
-  // pairs on new rows — so the box never needs business-collection lookups.
-  // Marking the message sent (from ANY channel) flips facebookStatus to SENT,
-  // which removes the row from this box and the Facebook box at once.
-  if (view === "INSTAGRAM") {
-    return {
-      facebookStatus: "READY",
-      $or: [
-        { "businessSnapshot.socialProfiles.platform": "instagram" },
-        { "businessSnapshot.socialPlatforms": "instagram" },
-      ],
-    };
-  }
-  if (view === "ALL") return {};
-
-  if (STATUSES.includes(view as PipelineStatus)) {
-    return { pipelineStatus: view };
-  }
-
-  return {};
-}
 
 /**
  * OPENED / CLICKED are read from the outreach records — that is where the
@@ -514,19 +553,27 @@ async function loadCounts(): Promise<Record<string, number>> {
 
   const collection = await getProspectsCollection();
 
-  const [statusCounts, due, awaiting, opened, clicked, facebookReady, instagramReady] = await Promise.all([
-    Promise.all(
-      STATUSES.map((status) =>
-        collection.countDocuments({ pipelineStatus: status }, 1000).catch(() => 0)
-      )
-    ),
-    capCount(collection.countDocuments(filterForView("DUE"), 1000)),
-    capCount(collection.countDocuments({ outreachState: "UNCONTACTED" }, 1000)),
-    countTracked("OPENED"),
-    countTracked("CLICKED"),
-    capCount(collection.countDocuments({ facebookStatus: "READY" }, 1000)),
-    capCount(collection.countDocuments(filterForView("INSTAGRAM"), 1000)),
-  ]);
+  const [statusCounts, due, awaiting, opened, clicked, facebookReady, instagramReady, estimatedAll] =
+    await Promise.all([
+      // capCount, not `.catch(() => 0)`: a box with more than 1,000 rows used
+      // to report 0 (the Data API refuses the count), so CONTACTED and
+      // FOLLOW_UP badges read empty while holding thousands of prospects.
+      Promise.all(
+        STATUSES.map((status) =>
+          capCount(collection.countDocuments({ pipelineStatus: status }, 1000))
+        )
+      ),
+      capCount(collection.countDocuments(filterForView("DUE"), 1000)),
+      capCount(collection.countDocuments({ outreachState: "UNCONTACTED" }, 1000)),
+      countTracked("OPENED"),
+      countTracked("CLICKED"),
+      capCount(collection.countDocuments({ facebookStatus: "READY" }, 1000)),
+      capCount(collection.countDocuments(filterForView("INSTAGRAM"), 1000)),
+      // The real collection size — the per-status sum misses every row whose
+      // status is absent or unknown, which made ALL read 90 on a 4,000-row
+      // pipeline.
+      collection.estimatedDocumentCount().catch(() => null),
+    ]);
 
   const counts: Record<string, number> = {
     DUE: due,
@@ -541,7 +588,8 @@ async function loadCounts(): Promise<Record<string, number>> {
     counts[status] = statusCounts[index] ?? 0;
   });
 
-  counts.ALL = STATUSES.reduce((sum, status) => sum + (counts[status] ?? 0), 0);
+  const statusSum = STATUSES.reduce((sum, status) => sum + (counts[status] ?? 0), 0);
+  counts.ALL = typeof estimatedAll === "number" && estimatedAll > 0 ? estimatedAll : statusSum;
 
   // Derived, not queried: countDocuments with $ne is unreliable on this API,
   // and "everyone not awaiting" is exactly what the two totals already say.

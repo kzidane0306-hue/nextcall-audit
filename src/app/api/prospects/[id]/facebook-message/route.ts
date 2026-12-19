@@ -5,6 +5,7 @@ import { facebookOutreachService } from "@/services/facebookOutreachService";
 import { logger } from "@/lib/logger";
 
 import { getErrorMessage } from "@/lib/errors";
+import { invalidatePipelineCache } from "@/lib/pipelineCache";
 
 const GenerateMessageSchema = z.object({
   /** true = write a fresh message even when one is already stored. */
@@ -36,6 +37,8 @@ export async function POST(
     const force = parsed.success ? Boolean(parsed.data.force) : false;
 
     const message = await facebookOutreachService.ensureFacebookMessage(id, { force });
+    // The stored message is part of the cached list row.
+    if (message) invalidatePipelineCache();
 
     if (!message) {
       return NextResponse.json(

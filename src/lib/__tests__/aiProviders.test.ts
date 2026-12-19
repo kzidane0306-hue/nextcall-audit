@@ -5,15 +5,14 @@
 import { describe, expect, it, vi } from "vitest";
 
 vi.hoisted(() => {
-  process.env.GEMINI_API_KEY = process.env.GEMINI_API_KEY ?? "test-gemini-key";
-  process.env.OPENAI_API_KEY = process.env.OPENAI_API_KEY ?? "test-openai-key";
+  // Force test credentials: the real .env is loaded by the test runner, and
+  // these assertions are about request mapping, not about the live key.
+  process.env.GEMINI_API_KEY = "test-gemini-key";
+  process.env.GEMINI_MODEL = "gemini-test-model";
+  process.env.OPENAI_API_KEY = "test-openai-key";
 });
 
-import {
-  classifyGeminiFailure,
-  DEFAULT_GEMINI_MODEL,
-  GeminiProvider,
-} from "@/lib/ai/gemini";
+import { classifyGeminiFailure, GeminiProvider } from "@/lib/ai/gemini";
 import { classifyOpenAIFailure } from "@/lib/ai/openaiProvider";
 import { ProviderError, type LLMRequest } from "@/lib/ai/types";
 
@@ -54,9 +53,12 @@ describe("GeminiProvider.complete", () => {
     expect(fetchMock).toHaveBeenCalledTimes(1);
 
     const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+    // Resolve the model through the provider so an ambient GEMINI_MODEL
+    // override in the environment cannot break this mapping assertion.
     expect(url).toBe(
-      `https://generativelanguage.googleapis.com/v1beta/models/${DEFAULT_GEMINI_MODEL}:generateContent`
+      `https://generativelanguage.googleapis.com/v1beta/models/${provider.model}:generateContent`
     );
+    expect(provider.model).toMatch(/^gemini-/);
     const headers = init.headers as Record<string, string>;
     expect(headers["x-goog-api-key"]).toBe("test-gemini-key");
     expect(headers["Content-Type"]).toBe("application/json");

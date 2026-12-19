@@ -22,8 +22,12 @@ import { getErrorMessage } from "@/lib/errors";
  *   NVIDIA_BASE_URL / NVIDIA_ACCESS / NVIDIA_MODEL
  *   GROK_BASE_URL   / GROK_ACCESS   / GROK_MODEL
  *
- * One attempt per provider, no in-chain retries: a failed provider costs one
- * fallback hop, and the caller's timeout bounds the whole wait.
+ * A provider that just failed is PARKED for a cooldown (see cooldownMsFor):
+ * without it every screenshot paid the same failing call first — NVIDIA's
+ * "content safety screening is temporarily unavailable" 503 was hit 300+ times
+ * in a row — and the real provider (Groq) was only reached after that waste.
+ * When every provider is parked the call fails immediately instead of
+ * retrying known-broken endpoints; the job queue retries a minute later.
  */
 
 interface VisionProvider {
@@ -32,6 +36,34 @@ interface VisionProvider {
   baseUrl: string;
   access: string;
   model: string;
+}
+
+/** Why a provider failed — drives both the cooldown and the operator message. */
+export type VisionFailureKind = "rate-limit" | "auth" | "unavailable" | "bad-image" | "other";
+
+export interface VisionFailure {
+  provider: string;
+  label: string;
+  status: number | null;
+  kind: VisionFailureKind;
+  message: string;
+  /** True when this entry is a parked provider that was not called at all. */
+  parked?: boolean;
+}
+
+/** Thrown when every provider failed; carries the per-provider reasons. */
+export class VisionChainError extends Error {
+  readonly failures: VisionFailure[];
+
+  constructor(failures: VisionFailure[]) {
+    super(
+      `All vision providers failed. ${failures
+        .map((failure) => `${failure.label}: ${failure.message}`)
+        .join(" | ")}`
+    );
+    this.name = "VisionChainError";
+    this.failures = failures;
+  }
 }
 
 function readProvider(id: string, label: string, baseEnv: string, accessEnv: string, modelEnv: string): VisionProvider | null {
@@ -64,6 +96,101 @@ function rotatedProviders(): VisionProvider[] {
   rotationCursor += 1;
   return [...providers.slice(start), ...providers.slice(0, start)];
 }
+
+/* ---------------------------------------------------------------------------
+ * Cooldowns — a provider that just failed is skipped until its cooldown ends.
+ * ------------------------------------------------------------------------- */
+
+const COOLDOWN_RATE_LIMIT_DEFAULT_MS = 30_000;
+const COOLDOWN_RATE_LIMIT_MIN_MS = 10_000;
+const COOLDOWN_RATE_LIMIT_MAX_MS = 60_000;
+const COOLDOWN_UNAVAILABLE_MS = 60_000;
+const COOLDOWN_AUTH_MS = 10 * 60_000;
+
+const parkedUntil = new Map<string, number>();
+const lastFailure = new Map<string, VisionFailure>();
+
+/** Parses "HTTP 503: ..." into 503 (null when the message has no status). */
+function statusOf(message: string): number | null {
+  const match = /\bHTTP\s+(\d{3})\b/i.exec(message);
+  return match ? Number(match[1]) : null;
+}
+
+function classifyFailure(status: number | null, message: string): VisionFailureKind {
+  if (status === 429 || /rate.?limit|too many requests/i.test(message)) return "rate-limit";
+  if (status === 401 || status === 403 || /invalid api key|unauthorized|permission denied/i.test(message)) {
+    return "auth";
+  }
+  // A 400 about the image itself is the screenshot's problem, not the chain's.
+  if (status === 400 && /pixel|dimension|invalid image|unsupported image/i.test(message)) {
+    return "bad-image";
+  }
+  if (status === 408 || (status !== null && status >= 500) || /timed? ?out|aborted|fetch failed|ECONNRESET/i.test(message)) {
+    return "unavailable";
+  }
+  return "other";
+}
+
+/**
+ * How long to park a provider after a failure.
+ *   rate limit  — a per-minute cap clears in seconds (honour the provider's
+ *                 "try again in Xs" hint, clamped to 10-60 s), but a per-DAY
+ *                 token cap ("tokens per day (TPD): Limit 200000") will not
+ *                 clear for hours — park it for an hour so the worker stops
+ *                 hammering a quota that cannot recover
+ *   unavailable — 60 s (NVIDIA's 503 "safety screening" outages last minutes)
+ *   auth        — 10 min (a bad key does not fix itself)
+ *   bad image   — 0: the next screenshot is a different image
+ */
+function cooldownMsFor(kind: VisionFailureKind, message: string): number {
+  if (kind === "rate-limit") {
+    if (/tokens?\s+per\s+day|\bTPD\b|\bRPD\b|per\s+day/i.test(message)) {
+      const hours = /try again in\s*(\d+(?:\.\d+)?)\s*h/i.exec(message);
+      if (hours) {
+        return Math.min(6 * 60 * 60_000, Math.max(10 * 60_000, Math.round(Number(hours[1]) * 3600_000)));
+      }
+      return 60 * 60_000;
+    }
+    const hint = /try again in\s*(\d+(?:\.\d+)?)\s*s/i.exec(message);
+    if (hint) {
+      const ms = Math.round(Number(hint[1]) * 1000);
+      return Math.min(COOLDOWN_RATE_LIMIT_MAX_MS, Math.max(COOLDOWN_RATE_LIMIT_MIN_MS, ms));
+    }
+    return COOLDOWN_RATE_LIMIT_DEFAULT_MS;
+  }
+  if (kind === "unavailable") return COOLDOWN_UNAVAILABLE_MS;
+  if (kind === "auth") return COOLDOWN_AUTH_MS;
+  return 0;
+}
+
+function park(provider: VisionProvider, failure: VisionFailure): void {
+  lastFailure.set(provider.id, failure);
+  const cooldown = cooldownMsFor(failure.kind, failure.message);
+  if (cooldown > 0) {
+    parkedUntil.set(provider.id, Date.now() + cooldown);
+    logger.warn(
+      `[VisionChain] ${provider.label} parked for ${Math.round(cooldown / 1000)}s (${failure.kind}).`
+    );
+  }
+}
+
+function isParked(provider: VisionProvider): boolean {
+  const until = parkedUntil.get(provider.id);
+  if (until === undefined) return false;
+  if (Date.now() >= until) {
+    parkedUntil.delete(provider.id);
+    return false;
+  }
+  return true;
+}
+
+/** Test helper: forget every cooldown and failure. */
+export function resetVisionChainState(): void {
+  parkedUntil.clear();
+  lastFailure.clear();
+  rotationCursor = 0;
+}
+
 function stripFences(text: string): string {
   const trimmed = (text ?? "").trim();
   const fenced = /^```(?:json)?\s*([\s\S]*?)\s*```$/.exec(trimmed);
@@ -113,7 +240,9 @@ async function callOpenAICompatibleVision(provider: VisionProvider, req: VisionC
   });
 
   if (!response.ok) {
-    const detail = (await response.text()).slice(0, 200).replace(/\s+/g, " ");
+    // 400 chars, not 200: the retry hint ("Please try again in 6.5s" / the
+    // daily cap) sits near the end of Groq's error and was being cut off.
+    const detail = (await response.text()).slice(0, 400).replace(/\s+/g, " ");
     throw new Error(`HTTP ${response.status}: ${detail}`);
   }
 
@@ -133,42 +262,82 @@ async function callOpenAICompatibleVision(provider: VisionProvider, req: VisionC
 }
 
 /**
- * Reads one screenshot through the vision chain. Throws when every provider
- * failed — the caller turns that into an operator-friendly message.
+ * Reads one screenshot through the vision chain. Throws VisionChainError when
+ * every provider failed — the caller turns it into an operator-friendly message.
  */
 export async function readWithVisionChain(req: VisionChainRequest): Promise<VisionChainResult> {
-  const failures: string[] = [];
+  const providers = rotatedProviders();
+  const failures: VisionFailure[] = [];
 
-  for (const provider of rotatedProviders()) {
+  for (const provider of providers) {
+    if (isParked(provider)) {
+      const parked = lastFailure.get(provider.id);
+      failures.push({
+        ...(parked ?? {
+          provider: provider.id,
+          label: provider.label,
+          status: null,
+          kind: "unavailable" as VisionFailureKind,
+          message: "cooling down after a recent failure",
+        }),
+        parked: true,
+      });
+      continue;
+    }
+
     const started = Date.now();
     try {
       const text = await callOpenAICompatibleVision(provider, req);
       logger.info(`[VisionChain] ${provider.label} (${provider.model}) answered in ${Date.now() - started}ms.`);
       return { text, provider: provider.id, model: provider.model };
     } catch (error) {
-      failures.push(`${provider.label}: ${getErrorMessage(error)}`);
-      logger.warn(`[VisionChain] ${provider.label} failed in ${Date.now() - started}ms: ${getErrorMessage(error)}`);
+      const message = getErrorMessage(error);
+      const status = statusOf(message);
+      const kind = classifyFailure(status, message);
+      const failure: VisionFailure = {
+        provider: provider.id,
+        label: provider.label,
+        status,
+        kind,
+        message,
+      };
+      failures.push(failure);
+      park(provider, failure);
+      logger.warn(`[VisionChain] ${provider.label} failed in ${Date.now() - started}ms: ${message}`);
     }
   }
 
-  // Last resort: the FreeLLMApi router. The gateway falls back across its own
-  // providers; json:true nudges its models toward a bare JSON answer.
-  try {
-    const llm = await generateLLMResponse({
-      system: req.system,
-      user: req.user,
-      images: [{ mimeType: req.mimeType, data: req.imageBase64 }],
-      temperature: 0,
-      maxOutputTokens: req.maxTokens,
-      json: true,
-    });
-    const text = stripFences(llm.text ?? "");
-    if (!text) throw new Error("the router answered with empty content");
-    logger.info(`[VisionChain] router fallback (${llm.model}) answered.`);
-    return { text, provider: llm.provider, model: llm.model };
-  } catch (error) {
-    failures.push(`FreeLLMApi router: ${getErrorMessage(error)}`);
+  // Every configured provider was parked or failed. Do not fall through to the
+  // router when the failure is a bad image — no provider can read it.
+  const badImageOnly = failures.length > 0 && failures.every((failure) => failure.kind === "bad-image");
+  if (!badImageOnly) {
+    // Last resort: the FreeLLMApi router. The gateway falls back across its own
+    // providers; singleAttempt keeps this from sleeping 2 s per provider, since
+    // we are already deep inside a fallback chain.
+    try {
+      const llm = await generateLLMResponse({
+        system: req.system,
+        user: req.user,
+        images: [{ mimeType: req.mimeType, data: req.imageBase64 }],
+        temperature: 0,
+        maxOutputTokens: req.maxTokens,
+        json: true,
+        singleAttempt: true,
+      });
+      const text = stripFences(llm.text ?? "");
+      if (!text) throw new Error("the router answered with empty content");
+      logger.info(`[VisionChain] router fallback (${llm.model}) answered.`);
+      return { text, provider: llm.provider, model: llm.model };
+    } catch (error) {
+      failures.push({
+        provider: "router",
+        label: "FreeLLMApi router",
+        status: statusOf(getErrorMessage(error)),
+        kind: "other",
+        message: getErrorMessage(error),
+      });
+    }
   }
 
-  throw new Error(`All vision providers failed. ${failures.join(" | ")}`);
+  throw new VisionChainError(failures);
 }

@@ -11,7 +11,23 @@ const mocks = vi.hoisted(() => ({
 
 vi.mock("@/lib/ai/visionChain", () => ({
   readWithVisionChain: mocks.readWithVisionChain,
+  VisionChainError: class VisionChainError extends Error {
+    failures: Array<{
+      provider: string;
+      label: string;
+      status: number | null;
+      kind: string;
+      message: string;
+    }>;
+    constructor(failures: VisionChainError["failures"]) {
+      super(`All vision providers failed. ${failures.map((f) => `${f.label}: ${f.message}`).join(" | ")}`);
+      this.name = "VisionChainError";
+      this.failures = failures;
+    }
+  },
 }));
+
+import { VisionChainError } from "@/lib/ai/visionChain";
 
 function reply(fields: Record<string, unknown>) {
   return {
@@ -112,6 +128,82 @@ describe("extractFromScreenshot", () => {
     ).rejects.toThrow(/not an image/i);
 
     expect(mocks.readWithVisionChain).not.toHaveBeenCalled();
+  });
+
+  it("says a provider is down instead of blaming a rate limit", async () => {
+    vi.useFakeTimers();
+
+    const error = new VisionChainError([
+      {
+        provider: "nvidia",
+        label: "NVIDIA NIM",
+        status: 503,
+        kind: "unavailable",
+        message: "HTTP 503: content safety screening is temporarily unavailable",
+      },
+      {
+        provider: "grok",
+        label: "Grok (xAI)",
+        status: 429,
+        kind: "rate-limit",
+        message: "HTTP 429: Rate limit reached ... Please try again in 6.5s.",
+      },
+    ]);
+    mocks.readWithVisionChain.mockRejectedValue(error);
+
+    const pending = extractFromScreenshot("google", screenshot(), { timeoutMs: 30_000 });
+    let thrown: ScreenshotError | null = null;
+    const caught = pending.catch((error: unknown) => {
+      thrown = error as ScreenshotError;
+    });
+    await vi.advanceTimersByTimeAsync(30_000);
+    await caught;
+
+    expect(thrown).not.toBeNull();
+    expect(thrown!.userMessage).toContain("NVIDIA NIM is down (HTTP 503)");
+    expect(thrown!.userMessage).toContain("Grok (xAI) is rate-limited");
+  });
+
+  it("blames the key when a vision provider rejects its credential", async () => {
+    vi.useFakeTimers();
+
+    mocks.readWithVisionChain.mockRejectedValue(
+      new VisionChainError([
+        {
+          provider: "nvidia",
+          label: "NVIDIA NIM",
+          status: 401,
+          kind: "auth",
+          message: "HTTP 401: Invalid API key",
+        },
+      ])
+    );
+
+    const pending = extractFromScreenshot("google", screenshot(), { timeoutMs: 30_000 });
+    const assertion = expect(pending).rejects.toThrow(/rejected its API key/i);
+    await vi.advanceTimersByTimeAsync(30_000);
+    await assertion;
+  });
+
+  it("asks for a new screenshot when the image itself is too small", async () => {
+    vi.useFakeTimers();
+
+    mocks.readWithVisionChain.mockRejectedValue(
+      new VisionChainError([
+        {
+          provider: "grok",
+          label: "Grok (xAI)",
+          status: 400,
+          kind: "bad-image",
+          message: "HTTP 400: Image must have at least 32 pixels in each dimension",
+        },
+      ])
+    );
+
+    const pending = extractFromScreenshot("google", screenshot(), { timeoutMs: 30_000 });
+    const assertion = expect(pending).rejects.toThrow(/too small to read/i);
+    await vi.advanceTimersByTimeAsync(30_000);
+    await assertion;
   });
 });
 

@@ -1,7 +1,7 @@
 import "server-only";
 
 import { z } from "zod";
-import { readWithVisionChain } from "@/lib/ai/visionChain";
+import { readWithVisionChain, VisionChainError } from "@/lib/ai/visionChain";
 import { logger } from "@/lib/logger";
 
 /**
@@ -87,6 +87,17 @@ const MAX_RATE_LIMIT_RETRIES = 2;
 
 /** How long the router asked us to wait, in ms; null when it is not a 429. */
 function rateLimitWaitMs(error: unknown): number | null {
+  // Every provider is parked after a recent failure: sleeping and retrying
+  // inside this request cannot succeed — fail now and let the job queue
+  // retry once the cooldown has passed.
+  if (
+    error instanceof VisionChainError &&
+    error.failures.length > 0 &&
+    error.failures.every((failure) => failure.parked)
+  ) {
+    return null;
+  }
+
   const message = error instanceof Error ? error.message : String(error ?? "");
   if (!/429|rate.?limit|routing_exhausted|models exhausted/i.test(message)) return null;
 
@@ -223,6 +234,45 @@ export async function extractFromScreenshot(
  */
 function describeFailure(label: string, error: unknown): string {
   const message = error instanceof Error ? error.message : String(error ?? "");
+
+  // The vision chain reports exactly which provider failed and why — say that,
+  // instead of blaming "a rate limit" whenever the combined text mentions 429
+  // (NVIDIA's 503 and a dead router key were being reported as rate limits).
+  if (error instanceof VisionChainError && error.failures.length > 0) {
+    const failures = error.failures;
+    const kinds = new Set(failures.map((failure) => failure.kind));
+    const detail = failures
+      .map((failure) => {
+        switch (failure.kind) {
+          case "rate-limit":
+            return `${failure.label} is rate-limited`;
+          case "unavailable":
+            return `${failure.label} is down (${failure.status ? `HTTP ${failure.status}` : "no answer"})`;
+          case "auth":
+            return `${failure.label} rejected its API key (${failure.status ?? 401})`;
+          case "bad-image":
+            return `${failure.label} could not read the image (too small)`;
+          default:
+            return `${failure.label} failed${failure.status ? ` (HTTP ${failure.status})` : ""}`;
+        }
+      })
+      .join("; ");
+
+    if (kinds.size === 1 && kinds.has("bad-image")) {
+      return `The ${label} screenshot is too small to read — the image must be at least 32 pixels on each side. Take a fresh screenshot of the page and add the business again.`;
+    }
+
+    if (kinds.has("auth")) {
+      return `The ${label} screenshot was not read because a vision provider rejected its API key (${detail}). Fix the credential (NVIDIA_ACCESS for NVIDIA NIM, GROK_ACCESS for the Groq slot) and the queued job will go through.`;
+    }
+
+    const allRateLimited = [...kinds].every((kind) => kind === "rate-limit" || kind === "other");
+    if (allRateLimited) {
+      return `All the AI vision models were rate-limited on free-tier tokens per minute (${detail}), so the ${label} screenshot was not read. Nothing is wrong with the screenshot — the job retries automatically when the minute window resets.`;
+    }
+
+    return `The AI vision providers are unavailable right now (${detail}), so the ${label} screenshot was not read. The screenshot itself is fine — the job retries automatically.`;
+  }
 
   if (/429|rate.?limit|models exhausted|routing_exhausted/i.test(message)) {
     return `All the AI models were briefly busy (free-tier rate limit), so the ${label} screenshot was not read. The job will retry automatically; nothing is wrong with the screenshot.`;

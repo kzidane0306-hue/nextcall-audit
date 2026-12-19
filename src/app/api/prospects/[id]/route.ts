@@ -10,6 +10,7 @@ import { SocialProfile, CrawlMetadata } from "@/types";
 import { normalizeFacebookPageUrl } from "@/lib/facebookUrl";
 
 import { getErrorMessage } from "@/lib/errors";
+import { invalidatePipelineCache } from "@/lib/pipelineCache";
 // 1. Define the Schema at the top level
 const UpdateProspectSchema = z.object({
   status: z.enum(["NEW", "READY_TO_CONTACT", "CONTACTED", "FOLLOW_UP", "QUALIFIED", "CONVERTED", "UNQUALIFIED", "CLOSED_LOST"]).optional(),
@@ -182,6 +183,9 @@ export async function PATCH(
       await prospectPersistenceService.updateSuppression(id, isSuppressed, suppressionReason || null);
     }
 
+    // Any edit can move a row between boxes — drop the list cache.
+    invalidatePipelineCache();
+
     const updatedProspect = await prospectPersistenceService.getProspectById(id);
     return NextResponse.json({ prospect: updatedProspect });
 
@@ -209,6 +213,8 @@ export async function DELETE(
     await outreachPersistenceService.deleteOutreachForProspect(id);
     await auditPersistenceService.deleteAuditsForBusiness(prospect.businessId);
     await persistenceService.deleteBusiness(prospect.businessId);
+
+    invalidatePipelineCache();
 
     logger.info(`[API /prospects/[id]] Deleted prospect ${id} (business ${prospect.businessId}).`);
 

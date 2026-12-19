@@ -1,5 +1,6 @@
 import "server-only";
 
+import { TooManyDocumentsToCountError } from "@datastax/astra-db-ts";
 import { AppNotification, NotificationSettings, NotificationType } from "@/types";
 import {
   CRITICAL_NOTIFICATION_TYPES,
@@ -314,11 +315,37 @@ export class NotificationService {
       if (options?.unreadOnly) filter.read = false;
       if (options?.type) filter.type = options.type;
 
-      const cursor = collection.find(filter);
-      const docs = (await cursor.toArray()) as unknown as AppNotification[];
-      // Sorted in process: keeps the query free of index requirements.
+      // Bounded newest-first read. This used to `find(filter)` with NO limit —
+      // the collection holds thousands of rows, so every 2-minute bell poll
+      // pulled the whole thing and timed out at 45 s. Sorted finds are capped
+      // at 50 documents by the Data API, so a larger page is fetched in
+      // parallel 50-row slices (skip works with sort).
+      const offsets: number[] = [];
+      for (let skip = 0; skip < limit; skip += 50) offsets.push(skip);
+
+      const slices = await Promise.all(
+        offsets.map((skip) =>
+          collection
+            .find(filter, { sort: { createdAt: -1 }, skip, limit: 50 })
+            .toArray()
+        )
+      );
+
+      const seen = new Set<string>();
+      const docs: AppNotification[] = [];
+      for (const slice of slices) {
+        for (const doc of slice as unknown as AppNotification[]) {
+          const key = String(doc.id ?? "");
+          if (key) {
+            if (seen.has(key)) continue;
+            seen.add(key);
+          }
+          docs.push(doc);
+        }
+      }
+
       return docs
-        .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+        .sort((a, b) => String(b.createdAt ?? "").localeCompare(String(a.createdAt ?? "")))
         .slice(0, limit);
     } catch (error) {
       logger.error(
@@ -332,10 +359,12 @@ export class NotificationService {
   async unreadCount(): Promise<number> {
     try {
       const collection = await getNotificationsCollection();
-      const cursor = collection.find({ read: false });
-      const docs = await cursor.toArray();
-      return docs.length;
+      // A count, not a fetch: `find({ read: false }).toArray()` pulled every
+      // unread row (thousands) and timed out at 45 s. The Data API refuses to
+      // count past 1,000, so an overflowing badge reports the cap.
+      return await collection.countDocuments({ read: false }, 1000);
     } catch (error) {
+      if (error instanceof TooManyDocumentsToCountError) return 1000;
       logger.error(
         "[NotificationService] Failed to count unread:",
         getErrorMessage(error)
@@ -368,10 +397,30 @@ export class NotificationService {
   async markAllRead(): Promise<number> {
     try {
       const collection = await getNotificationsCollection();
-      const cursor = collection.find({ read: false });
-      const docs = (await cursor.toArray()) as unknown as AppNotification[];
-      // Marked one by one: works on both Astra and the in-memory DB shim.
-      return await this.markRead(docs.map((d) => d.id));
+
+      // One bulk update instead of "load every unread row, then update them
+      // one by one" — with thousands of rows that fetch timed out at 45 s.
+      const bulk = collection as unknown as {
+        updateMany?: (
+          filter: Record<string, unknown>,
+          update: Record<string, unknown>
+        ) => Promise<{ modifiedCount?: number; matchedCount?: number }>;
+      };
+      if (typeof bulk.updateMany === "function") {
+        const result = await bulk.updateMany({ read: false }, { $set: { read: true } });
+        return result.modifiedCount ?? result.matchedCount ?? 0;
+      }
+
+      // Fallback for the in-memory shim: bounded pages of 50.
+      let updated = 0;
+      for (let page = 0; page < 20; page++) {
+        const docs = (await collection
+          .find({ read: false }, { limit: 50 })
+          .toArray()) as unknown as AppNotification[];
+        if (docs.length === 0) break;
+        updated += await this.markRead(docs.map((d) => d.id));
+      }
+      return updated;
     } catch (error) {
       logger.error(
         "[NotificationService] Failed to mark all read:",
@@ -386,10 +435,9 @@ export class NotificationService {
     try {
       const collection = await getNotificationsCollection();
       const cutoff = new Date(Date.now() - days * 24 * 60 * 60 * 1000).toISOString();
-      const cursor = collection.find({});
-      const docs = (await cursor.toArray()) as unknown as AppNotification[];
-      const stale = docs.filter((d) => d.createdAt < cutoff).map((d) => d.id);
-      return await this.markDeleted(stale);
+      // deleteMany, not "load the whole collection and delete one by one".
+      const result = await collection.deleteMany({ createdAt: { $lt: cutoff } });
+      return result.deletedCount ?? 0;
     } catch (error) {
       logger.error(
         "[NotificationService] Failed to prune:",
@@ -397,17 +445,6 @@ export class NotificationService {
       );
       return 0;
     }
-  }
-
-  private async markDeleted(ids: string[]): Promise<number> {
-    if (ids.length === 0) return 0;
-    const collection = await getNotificationsCollection();
-    let deleted = 0;
-    for (const id of ids) {
-      const result = await collection.deleteOne({ id });
-      deleted += result.deletedCount ?? 0;
-    }
-    return deleted;
   }
 }
 
