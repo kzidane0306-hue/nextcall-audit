@@ -7,20 +7,29 @@ import { getErrorMessage } from "@/lib/errors";
 
 /**
  * The vision chain: reads screenshots with the strongest available image
- * model. Both configured providers are WORKERS, not a queue: every call starts
- * at the next provider in rotation (round-robin), so two screenshots submitted
- * together are read in parallel by two different models instead of both
- * hammering NVIDIA first. Failures still fall back through the remaining
- * providers in order, and the FreeLLMApi router stays the last resort.
+ * model. Every configured provider is an EQUAL WORKER in a round-robin
+ * rotation — each call starts at the next active worker, so screenshots
+ * submitted together are read in parallel by different models instead of all
+ * hammering one endpoint first. A worker that just failed is parked (see
+ * cooldownMsFor) and left out of the rotation pool so it cannot take a turn
+ * while it is down. Failures still fall back through the remaining workers in
+ * order, and the FreeLLMApi router stays the last resort.
  *
  *   1. NVIDIA NIM — nvidia/nemotron-3.5-super-vl
- *   2. Groq slot — Groq's vision model (qwen3.8-27b), a full worker too
- *   3. FreeLLMApi router — the global gateway (auto:main) as the last resort
+ *   2. Groq slot 1 — Groq's vision model (qwen3.8-27b)
+ *   3. FreeLLMApi router — the global gateway (auto), direct key
+ *   4. FreeLLMApi router fallback — only when no direct worker is configured
+ *
+ * One screenshot = one worker, and parallel reads spread across the workers
+ * instead of landing on the same AI. When NVIDIA is healthy again it simply
+ * rejoins the rotation as a third worker.
  *
  * Env vars are read at CALL time (so serverless env changes need no rebuild)
  * and deliberately avoid the words key/token/secret, like FREE{n}_*:
  *   NVIDIA_BASE_URL / NVIDIA_ACCESS / NVIDIA_MODEL
  *   GROK_BASE_URL   / GROK_ACCESS   / GROK_MODEL
+ *   OPENROUTER_BASE_URL / OPENROUTER_ACCESS / OPENROUTER_MODEL  (free gemma-4)
+ *   FREELLM_BASE_URL / FREELLM_ACCESS / FREELLM_MODEL  (FreeLLMApi router)
  *
  * A provider that just failed is PARKED for a cooldown (see cooldownMsFor):
  * without it every screenshot paid the same failing call first — NVIDIA's
@@ -66,10 +75,17 @@ export class VisionChainError extends Error {
   }
 }
 
-function readProvider(id: string, label: string, baseEnv: string, accessEnv: string, modelEnv: string): VisionProvider | null {
-  const baseUrl = (process.env[baseEnv] ?? "").trim().replace(/\/+$/, "");
+function readProvider(
+  id: string,
+  label: string,
+  baseEnv: string,
+  accessEnv: string,
+  modelEnv: string,
+  fallback: { baseUrl?: string; model?: string } = {}
+): VisionProvider | null {
+  const baseUrl = (process.env[baseEnv] || fallback.baseUrl || "").trim().replace(/\/+$/, "");
   const access = (process.env[accessEnv] ?? "").trim();
-  const model = (process.env[modelEnv] ?? "").trim();
+  const model = (process.env[modelEnv] || fallback.model || "").trim();
   if (!baseUrl || !access || !model) return null;
   return { id, label, baseUrl, access, model };
 }
@@ -77,24 +93,38 @@ function readProvider(id: string, label: string, baseEnv: string, accessEnv: str
 function configuredProviders(): VisionProvider[] {
   return [
     readProvider("nvidia", "NVIDIA NIM", "NVIDIA_BASE_URL", "NVIDIA_ACCESS", "NVIDIA_MODEL"),
-    readProvider("grok", "Grok (xAI)", "GROK_BASE_URL", "GROK_ACCESS", "GROK_MODEL"),
+    readProvider("grok", "Groq (Qwen-VL)", "GROK_BASE_URL", "GROK_ACCESS", "GROK_MODEL"),
+    // OpenRouter's free gemma-4 tier — a third image worker. It parks on the
+    // upstream 429 while the free pool is hammered and re-joins on its own
+    // once capacity returns (verified live Dec 22: the nemotron :free vision
+    // models route back to NVIDIA and share its screening outage, so gemma
+    // is the only OpenRouter vision model that can succeed independently).
+    readProvider("openrouter", "OpenRouter (gemma-4)", "OPENROUTER_BASE_URL", "OPENROUTER_ACCESS", "OPENROUTER_MODEL"),
+    // FreeLLMApi router as a direct, equal vision worker with its own key and
+    // quota. Called straight through the vision chain (not via the text
+    // gateway) so a router failure never parks the text/report circuit breaker.
+    readProvider("freellm", "FreeLLMAPI router", "FREELLM_BASE_URL", "FREELLM_ACCESS", "FREELLM_MODEL"),
   ].filter((provider): provider is VisionProvider => provider !== null);
 }
 
-/** Round-robin cursor: every call starts at the next provider. */
+/** Round-robin cursor: every call starts at the next active provider. */
 let rotationCursor = 0;
 
 /**
- * The configured providers in ROTATION order: call N starts at provider
- * N mod length. Two parallel calls therefore land on two different models,
- * which is what makes the two screenshot reads genuinely simultaneous.
+ * The configured providers in ROTATION order: each call starts at active
+ * provider N mod length. Parked (just-failed) providers are left out of the
+ * pool so they cannot take a turn and skew the balance between the workers
+ * that are still healthy. Two parallel calls therefore land on two different
+ * models, which is what makes the two screenshot reads genuinely simultaneous.
  */
 function rotatedProviders(): VisionProvider[] {
-  const providers = configuredProviders();
-  if (providers.length <= 1) return providers;
-  const start = rotationCursor % providers.length;
+  const configured = configuredProviders();
+  const active = configured.filter((provider) => !isParked(provider));
+  const pool = active.length > 0 ? active : configured;
+  if (pool.length <= 1) return pool;
+  const start = rotationCursor % pool.length;
   rotationCursor += 1;
-  return [...providers.slice(start), ...providers.slice(0, start)];
+  return [...pool.slice(start), ...pool.slice(0, start)];
 }
 
 /* ---------------------------------------------------------------------------
@@ -137,14 +167,24 @@ function classifyFailure(status: number | null, message: string): VisionFailureK
  * "try again in 1h30m", "try again in 6.5s". Returns null when there is none.
  */
 function parseRetryHintMs(message: string): number | null {
-  const hint = /try again in\s+((?:\d+(?:\.\d+)?\s*[hms]\s*)+)/i.exec(message);
+  // "ms" must be matched before "m": an earlier version read Groq's
+  // "try again in 8.571428ms" as 8.571428 MINUTES + 0 seconds and parked a
+  // healthy key for 514s over an 8ms rate-limit window.
+  const hint = /try again in\s+((?:\d+(?:\.\d+)?\s*(?:ms|h|m|s)\s*)+)/i.exec(message);
   if (!hint) return null;
 
   let ms = 0;
-  for (const part of hint[1].matchAll(/(\d+(?:\.\d+)?)\s*([hms])/gi)) {
+  for (const part of hint[1].matchAll(/(\d+(?:\.\d+)?)\s*(ms|h|m|s)/gi)) {
     const value = Number(part[1]);
     const unit = part[2].toLowerCase();
-    ms += unit === "h" ? value * 3_600_000 : unit === "m" ? value * 60_000 : value * 1000;
+    ms +=
+      unit === "h"
+        ? value * 3_600_000
+        : unit === "m"
+          ? value * 60_000
+          : unit === "ms"
+            ? value
+            : value * 1000;
   }
   return ms > 0 ? ms : null;
 }
@@ -204,6 +244,33 @@ export function resetVisionChainState(): void {
   rotationCursor = 0;
 }
 
+/**
+ * How long the job queue should wait before retrying a vision read.
+ *
+ * With several workers parked for different lengths, wait for the SOONEST
+ * rate-limit cooldown — if the FreeLLMAPI worker frees up in 8 minutes while
+ * Groq is out of daily quota for 22 more, retrying at 8 minutes uses the
+ * router's returning quota instead of idling until Groq wakes. Outage cooldowns
+ * (NVIDIA's 60s 503) are only used when no provider is parked on a rate limit,
+ * so a dead endpoint does not make every job ping it once a minute while the
+ * keys sleep.
+ * Returns 0 when nothing is parked.
+ */
+export function visionRetryAfterMs(now: number = Date.now()): number {
+  let earliestRateLimit = Number.POSITIVE_INFINITY;
+  let earliestAny = Number.POSITIVE_INFINITY;
+  for (const [id, until] of parkedUntil.entries()) {
+    const remaining = until - now;
+    if (remaining <= 0) continue;
+    earliestAny = Math.min(earliestAny, remaining);
+    if (lastFailure.get(id)?.kind === "rate-limit") {
+      earliestRateLimit = Math.min(earliestRateLimit, remaining);
+    }
+  }
+  if (Number.isFinite(earliestRateLimit)) return earliestRateLimit;
+  return Number.isFinite(earliestAny) ? earliestAny : 0;
+}
+
 function stripFences(text: string): string {
   const trimmed = (text ?? "").trim();
   const fenced = /^```(?:json)?\s*([\s\S]*?)\s*```$/.exec(trimmed);
@@ -226,6 +293,13 @@ export interface VisionChainResult {
 }
 
 async function callOpenAICompatibleVision(provider: VisionProvider, req: VisionChainRequest): Promise<string> {
+  // Groq's free tier enforces a 1,000 output-tokens-per-minute (OTPM) ceiling
+  // PER REQUEST: a larger max_tokens is rejected outright with HTTP 429
+  // "Request too large ... expected output tokens exceed the enforced limit"
+  // (even when the minute's bucket is empty). The extraction JSON fits well
+  // under 850 tokens, so cap Groq slots there; NVIDIA keeps the full budget.
+  const maxTokens = provider.id.startsWith("grok") ? Math.min(req.maxTokens, 850) : req.maxTokens;
+
   const response = await fetch(`${provider.baseUrl}/chat/completions`, {
     method: "POST",
     headers: {
@@ -246,7 +320,7 @@ async function callOpenAICompatibleVision(provider: VisionProvider, req: VisionC
           ],
         },
       ],
-      max_tokens: req.maxTokens,
+      max_tokens: maxTokens,
       temperature: 0,
       stream: false,
     }),
@@ -279,10 +353,13 @@ async function callOpenAICompatibleVision(provider: VisionProvider, req: VisionC
  * every provider failed — the caller turns it into an operator-friendly message.
  */
 export async function readWithVisionChain(req: VisionChainRequest): Promise<VisionChainResult> {
+  const configured = configuredProviders();
   const providers = rotatedProviders();
   const failures: VisionFailure[] = [];
+  const attempted = new Set<string>();
 
   for (const provider of providers) {
+    attempted.add(provider.id);
     if (isParked(provider)) {
       const parked = lastFailure.get(provider.id);
       failures.push({
@@ -320,10 +397,39 @@ export async function readWithVisionChain(req: VisionChainRequest): Promise<Visi
     }
   }
 
+  // Providers left out of the rotation because they are still parked still
+  // belong in the failure list. Without them the operator only saw whichever
+  // worker happened to be unparked (typically NVIDIA's 503) and the message
+  // blamed the outage even when the real wait — and the deferral — was both
+  // Groq keys being out of daily quota.
+  for (const provider of configured) {
+    if (attempted.has(provider.id)) continue;
+    const parked = lastFailure.get(provider.id);
+    failures.push({
+      ...(parked ?? {
+        provider: provider.id,
+        label: provider.label,
+        status: null,
+        kind: "unavailable" as VisionFailureKind,
+        message: "cooling down after a recent failure",
+      }),
+      parked: true,
+    });
+  }
+
   // Every configured provider was parked or failed. Do not fall through to the
   // router when the failure is a bad image — no provider can read it.
+  //
+  // The router fallback is only for legacy deployments that configure no
+  // direct vision worker. When direct workers exist they are ALREADY in the
+  // round-robin above, and the shared text gateway's first slot (FREE1) is the
+  // text model: feeding it an image made NVIDIA answer 503 "content safety
+  // screening is temporarily unavailable", which parked the FREE1 circuit
+  // breaker and broke report generation for the next minute. So skip the
+  // router entirely once direct providers are configured.
+  const hasDirectProviders = configuredProviders().length > 0;
   const badImageOnly = failures.length > 0 && failures.every((failure) => failure.kind === "bad-image");
-  if (!badImageOnly) {
+  if (!badImageOnly && !hasDirectProviders) {
     // Last resort: the FreeLLMApi router. The gateway falls back across its own
     // providers; singleAttempt keeps this from sleeping 2 s per provider, since
     // we are already deep inside a fallback chain.

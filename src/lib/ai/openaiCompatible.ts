@@ -163,6 +163,13 @@ export class OpenAICompatibleProvider implements LLMProvider {
     const host = hostOf(this.baseUrl);
     if (host.endsWith("api.nvidia.com") || host.endsWith("api.groq.com")) {
       body.reasoning_effort = req.thinking === "low" ? "low" : "none";
+    } else if (host.endsWith("openrouter.ai")) {
+      // OpenRouter normalizes thinking behind its own `reasoning` object.
+      // The free nemotron tiers burn the whole max_tokens on invisible
+      // reasoning tokens and return content null without this — effort
+      // "low"/"minimal" + exclude keeps the answer inside the budget
+      // (verified live Dec 22; non-reasoning models ignore the field).
+      body.reasoning = { effort: req.thinking === "low" ? "low" : "minimal", exclude: true };
     }
 
     let res: Response;
